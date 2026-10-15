@@ -37,6 +37,9 @@
     "extract": "node browser-extract.mjs",
     "scan:hn": "node scan-hn.mjs",
     "scan": "node scan.mjs",
+    "apply": "node apply-harness.mjs",
+    "profile": "node profile-manager.mjs",
+    "jobspy": "python3 jobspy-scanner.py",
     "scan:full": "node scan-ats-full.mjs",
     "scan:seeds": "node scan-ats-full.mjs --seeds yc,a16z",
     "scan:yc": "node scan-ats-full.mjs --seeds yc",
@@ -100,6 +103,7 @@
   "license": "MIT",
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
+    "agent-browser-stealth": "^0.24.0-fork.2",
     "dotenv": "^18.0.4",
     "js-yaml": "^5.3.0",
     "playwright": "1.63.0",

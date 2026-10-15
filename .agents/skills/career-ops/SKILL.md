@@ -218,3 +218,29 @@ Agent(
 ```
 
 Execute the instructions from the loaded mode file.
+
+---
+
+## Agent Execution (GSD-style Multi-Runtime Routing)
+
+**Use `router.mjs`** for all subagent dispatches — never hardcode CLI commands:
+
+```bash
+node router.mjs build --mode=<mode> --task="<task>" --context="<files>" [--budget=<profile>]
+```
+
+This detects available CLIs, matches mode requirements to capability matrix, and outputs the right command.
+
+Run detection first to confirm what's available:
+```bash
+node router.mjs detect
+```
+
+| Budget | Priority |
+|--------|----------|
+| quality | sessions_spawn → openclaw_sessions → claude_code → opencode → kilo → gemini_cli |
+| balanced | claude_code → sessions_spawn → opencode → openclaw_sessions → kilo → gemini_cli |
+| budget | gemini_cli → kilo → opencode → claude_code → sessions_spawn → openclaw_sessions |
+
+Read `modes/_cli-registry.md` for the full capability matrix and mode requirements.
+

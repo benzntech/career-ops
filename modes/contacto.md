@@ -44,7 +44,17 @@ short message; otherwise run the LinkedIn power move below.
      company): say nothing extra, continue straight to step 1. This check is
      silent on a miss -- it is not a reason to pause the flow.
 
-1. **Find ONE target** via WebSearch -- search in this order and stop at the first
+### Optional MCP: linkedin-mcp
+
+If `linkedin-mcp` (or LinkedIn MCP server) is connected, you can use native MCP tools for search and outreach before falling back to WebSearch:
+- `search_people(keywords, location?)` -- Find people by role/company
+- `get_person_profile(public_id)` -- Get profile details (experience, education, skills)
+- `get_company_profile(public_id)` -- Get company info
+- `connect_with_person(to_member_id, message?)` -- Send connection request (confirm with user first)
+- `send_message(to_member_id, message)` -- Send message / InMail (confirm with user first)
+- `get_inbox()`, `search_conversations(query)` -- Recent conversations
+
+1. **Find ONE target** via linkedin-mcp or WebSearch -- search in this order and stop at the first
    one you can actually confirm:
    - Hiring manager of the team (usually the strongest primary at this stage)
    - Assigned recruiter

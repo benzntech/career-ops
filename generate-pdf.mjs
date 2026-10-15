@@ -40,6 +40,7 @@
  */
 
 import { chromium } from 'playwright';
+import { execFileSync } from 'child_process';
 import { resolve, dirname, relative, sep, isAbsolute, basename } from 'path';
 import { readFile } from 'fs/promises';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
@@ -1191,6 +1192,13 @@ function countRenderedPdfPages(pdfBuffer) {
   const pageCount = count ? Number(count[1]) : 0;
 
   if (!Number.isInteger(pageCount) || pageCount < 1) {
+    try {
+      const res = execFileSync('pdfinfo', ['-'], { input: pdfBuffer, stdio: ['pipe', 'pipe', 'ignore'] }).toString();
+      const match = res.match(/^Pages:\s+(\d+)/m);
+      if (match && Number(match[1]) > 0) return Number(match[1]);
+    } catch {
+      // Fallback failed, continue to throw
+    }
     throw new Error('Could not determine the rendered PDF page count from its page tree.');
   }
   return pageCount;
@@ -1948,14 +1956,55 @@ export async function renderHtmlToPdf(html, outputPath, opts = {}) {
   const launchBrowser = opts.launchBrowser || ((options) => chromium.launch(options));
   let browser = null;
   try {
-    browser = await launchBrowser({ headless: true });
-    return await renderInPage(browser, html, outputPath, opts);
+    try {
+      browser = await launchBrowser({ headless: true });
+      return await renderInPage(browser, html, outputPath, opts);
+    } catch (browserError) {
+      console.warn(`⚠️  Browser PDF failed (${browserError.message}); falling back to pandoc/xelatex...`);
+      return await renderWithPandoc(html, outputPath, opts);
+    }
   } finally {
     if (browser) {
       await browser.close().catch((err) => {
         console.warn(`⚠️  Browser cleanup failed: ${err.message}`);
       });
     }
+  }
+}
+
+async function renderWithPandoc(html, outputPath, opts = {}) {
+  const { writeFile, unlink } = await import('fs/promises');
+  const format = opts.format || 'a4';
+  const tmpDir = opts.baseDir ? dirname(resolve(opts.baseDir, outputPath)) : dirname(outputPath);
+  const tmpHtml = resolve(tmpDir, `.cv-tmp-${randomUUID()}.html`);
+  await writeFile(tmpHtml, html, 'utf-8');
+  try {
+    const pageSize = format === 'letter' ? 'letter' : 'a4';
+    execFileSync('pandoc', [
+      tmpHtml,
+      '-o', outputPath,
+      '--pdf-engine=xelatex',
+      '-V', 'geometry:margin=0.6in',
+      '-V', `papersize:${pageSize}`
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const pdfBuffer = await readFile(outputPath);
+    let pageCount = 1;
+    try {
+      pageCount = countRenderedPdfPages(pdfBuffer);
+    } catch {
+      try {
+        const info = execFileSync('pdfinfo', [outputPath], { stdio: ['pipe', 'pipe', 'ignore'] }).toString();
+        pageCount = Number(info.match(/^Pages:\s+(\d+)/m)?.[1] || 1);
+      } catch {
+        pageCount = 1;
+      }
+    }
+    console.log(`✅ PDF generated via pandoc fallback: ${outputPath}`);
+    console.log(`📊 Pages: ${pageCount}`);
+    console.log(`📦 Size: ${(pdfBuffer.length / 1024).toFixed(1)} KB`);
+    return { outputPath, pageCount, size: pdfBuffer.length };
+  } finally {
+    await unlink(tmpHtml).catch(() => {});
   }
 }
 

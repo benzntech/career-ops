@@ -329,6 +329,26 @@ Or just paste a job URL or description directly -- career-ops auto-detects it an
 
 In Codex, slash commands are not guaranteed. Use the same mode names in a prompt instead, or call them from `codex exec`.
 
+### OpenClaw
+
+OpenClaw uses the standalone skill pack in `openclaw-skills/`. Each mode is exposed as its own skill instead of routing through `/career-ops`:
+
+```text
+openclaw-skills/
+├── oferta/         # Full JD evaluation
+├── pdf/            # ATS PDF generation
+├── scan/           # Portal scanner
+├── tracker/        # Tracker queries and updates
+├── deep/           # Company research
+├── contacto/       # Outreach drafts
+├── batch/          # Parallel batch workflow
+├── patterns/       # Rejection pattern analysis
+├── followup/       # Follow-up cadence
+└── interview-prep/ # Interview prep dossier
+```
+
+Copy or symlink this directory into your OpenClaw skills location, then invoke the skills by name from OpenClaw.
+
 ## How It Works
 
 ```
@@ -600,6 +620,7 @@ The Go dashboard TUI, Node.js scripts, and AI agent modes all automatically resp
   <sub>Also runs on any agent-skill-standard CLI. See <a href="docs/SUPPORTED_CLIS.md">Supported CLIs</a>.</sub><br>
   <img src="https://img.shields.io/badge/Claude_Code-000?style=flat&logo=anthropic&logoColor=white" alt="Claude Code">
   <img src="https://img.shields.io/badge/OpenCode-111827?style=flat&logo=terminal&logoColor=white" alt="OpenCode">
+  <img src="https://img.shields.io/badge/OpenClaw-0F172A?style=flat&logo=gnubash&logoColor=white" alt="OpenClaw">
   <img src="https://img.shields.io/badge/Antigravity_CLI-4285F4?style=flat&logo=google&logoColor=white" alt="Antigravity CLI">
   <img src="https://img.shields.io/badge/Codex-412991?style=flat&logo=openai&logoColor=white" alt="Codex">
   <img src="https://img.shields.io/badge/Qwen-615CED?style=flat" alt="Qwen">

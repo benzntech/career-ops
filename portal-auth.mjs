@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * portal-auth.mjs — Persistent browser session manager via agent-browser
+ * portal-auth.mjs — Persistent browser session manager via chrome-use
  *
  * Usage:
  *   node portal-auth.mjs login <portal>      # Login (visible browser)
@@ -12,9 +12,8 @@
  *
  * Portals: linkedin, naukri, indeed, instahyre, wellfound
  *
- * For aggressive portals (LinkedIn), use agent-browser-stealth fork:
- *   npm install -g agent-browser-stealth  # provides `abs` CLI
- *   Then set BROWSER_CLI=abs in environment.
+ * Uses chrome-use for browser automation and session persistence:
+ *   Sessions: ~/.chrome-use/sessions/{portal}-default.json
  *
  * See also: scan-auth.mjs — full authenticated scanner with keyword search,
  *           pagination, dedup, and title filtering for job portals.

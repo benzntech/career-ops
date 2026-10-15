@@ -1,16 +1,14 @@
 #!/usr/bin/env node
 
 /**
- * scan-auth.mjs — Authenticated portal scanner via agent-browser
+ * scan-auth.mjs — Authenticated portal scanner via chrome-use
  *
  * Scans job portals that require login (LinkedIn, Naukri, Indeed, etc.)
  * using persistent browser sessions. First run: manual login. Subsequent
  * runs: reuse session.
  *
- * For aggressive portals (LinkedIn), use agent-browser-stealth fork:
- *   npm install -g agent-browser-stealth  # provides `abs` CLI
- *   Then set BROWSER_CLI=abs in environment, or replace 'agent-browser'
- *   with 'abs' in the ab() function below.
+ * Uses chrome-use for browser automation and session persistence:
+ *   Sessions: ~/.chrome-use/sessions/{portal}-default.json
  *
  * Usage:
  *   node scan-auth.mjs --login <portal>       Login (visible browser)

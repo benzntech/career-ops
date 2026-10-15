@@ -169,9 +169,9 @@ const PORTALS = {
   },
 };
 
-// ── agent-browser CLI helper ────────────────────────────────────────
+// ── chrome-use CLI helper ───────────────────────────────────────────
 
-const BROWSER_CLI = process.env.BROWSER_CLI || 'agent-browser-stealth';
+const BROWSER_CLI = process.env.BROWSER_CLI || 'chrome-use';
 
 function ab(args, timeout = 60000) {
   return new Promise((resolve, reject) => {
@@ -184,12 +184,12 @@ function ab(args, timeout = 60000) {
         try { resolve(JSON.parse(stdout)); }
         catch { resolve({ success: true, data: stdout.trim() }); }
       } else {
-        reject(new Error(stderr || `agent-browser exited ${code}`));
+        reject(new Error(stderr || `${BROWSER_CLI} exited ${code}`));
       }
     });
     proc.on('error', err => {
       if (err.message.includes('ENOENT')) {
-        reject(new Error('agent-browser not found. Run: npm install -g agent-browser && agent-browser install'));
+        reject(new Error('chrome-use not found. Run: npm install -g chrome-use'));
       }
       reject(err);
     });
@@ -207,7 +207,12 @@ function statePath(portal) {
 
 function sessionFile(portal) {
   const p = PORTALS[portal];
-  return join(process.env.HOME || '', '.agent-browser', 'sessions', `${p?.sessionName || portal}-default.json`);
+  const sessionName = p?.sessionName || portal;
+  const cuPath = join(process.env.HOME || '', '.chrome-use', 'sessions', `${sessionName}-default.json`);
+  if (existsSync(cuPath)) return cuPath;
+  const abPath = join(process.env.HOME || '', '.agent-browser', 'sessions', `${sessionName}-default.json`);
+  if (existsSync(abPath)) return abPath;
+  return cuPath;
 }
 
 function saveState(portal, data) {
@@ -293,7 +298,7 @@ async function doLogin(portal, config) {
 async function validateSession(portal) {
   const p = PORTALS[portal];
   if (!sessionExists(portal)) {
-    console.log(`❌ No agent-browser session for ${p.name}`);
+    console.log(`❌ No chrome-use session for ${p.name}`);
     return false;
   }
 
@@ -838,7 +843,7 @@ async function main() {
   }
 
   console.log(`
-scan-auth.mjs — Authenticated portal scanner (agent-browser)
+scan-auth.mjs — Authenticated portal scanner (chrome-use)
 
 Usage:
   node scan-auth.mjs --login <portal>     Login (visible browser, first time)
@@ -858,7 +863,7 @@ Configure in portals.yml:
   title_filter.positive/negative      — same filter as regular scan
 
 Portals: ${Object.keys(PORTALS).join(', ')}
-Sessions: ~/.agent-browser/sessions/{portal}-default.json
+Sessions: ~/.chrome-use/sessions/{portal}-default.json
 `);
 }
 

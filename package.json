@@ -74,7 +74,6 @@
     "application:init": "node application-artifacts.mjs --init",
     "build:dashboard": "node build-dashboard.mjs",
     "serve:dashboard": "cd dashboard && go run .",
-    "postinstall": "npx playwright install chromium || npx playwright install chromium",
     "manifesto": "node manifesto.mjs"
   },
   "keywords": [
@@ -103,10 +102,8 @@
   "license": "MIT",
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
-    "agent-browser-stealth": "^0.24.0-fork.2",
     "dotenv": "^18.0.4",
     "js-yaml": "^5.3.0",
-    "playwright": "1.63.0",
     "undici": "^6.28.1"
   }
 }

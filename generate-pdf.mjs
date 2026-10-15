@@ -35,12 +35,11 @@
  * warns with trimming guidance by default. --strict-pages turns that warning
  * into a hard rejection without publishing the render as successful.
  *
- * Requires: @playwright/test (or playwright) installed.
- * Uses Chromium headless to render the HTML and produce a clean, ATS-parseable PDF.
+ * Requires: chrome-use installed (or pandoc/xelatex fallback).
+ * Uses chrome-use to render the HTML and produce a clean, ATS-parseable PDF.
  */
 
-import { chromium } from 'playwright';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { resolve, dirname, relative, sep, isAbsolute, basename } from 'path';
 import { readFile } from 'fs/promises';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
@@ -1952,23 +1951,89 @@ export async function inlineLocalFonts(html) {
  * }} [opts]
  * @returns {Promise<{outputPath: string, pageCount: number, size: number}>}
  */
-export async function renderHtmlToPdf(html, outputPath, opts = {}) {
-  const launchBrowser = opts.launchBrowser || ((options) => chromium.launch(options));
-  let browser = null;
+function runChromeUse(args, timeout = 35000) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('chrome-use', args, { timeout, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    proc.stdout.on('data', (d) => { stdout += d; });
+    proc.stderr.on('data', (d) => { stderr += d; });
+    proc.on('close', (code) => {
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(stderr || stdout || `chrome-use exited ${code}`));
+    });
+    proc.on('error', reject);
+  });
+}
+
+async function renderWithChromeUse(html, outputPath, opts = {}) {
+  const { writeFile, unlink } = await import('fs/promises');
+  const outputRoot = opts.workspaceRoot || workspaceRoot;
+  const format = resolvePageFormat(opts.format, { profilePath: resolve(outputRoot, 'config', 'profile.yml') });
+  const requestedBaseDir = resolve(opts.baseDir || outputRoot);
+  const baseDir = (requestedBaseDir === outputRoot || requestedBaseDir.startsWith(outputRoot + sep))
+    ? requestedBaseDir
+    : outputRoot;
+  const tmpDir = existsSync(resolve(baseDir, 'output')) ? resolve(baseDir, 'output') : baseDir;
+  const tmpHtmlPath = resolve(tmpDir, `.cv-tmp-${randomUUID()}.html`);
+
+  const formatCss = PAGE_CSS_SIZE[format] || PAGE_CSS_SIZE.a4;
+  let styledHtml = html;
+  if (!styledHtml.includes('@page')) {
+    styledHtml = styledHtml.replace('</head>', `<style>@page { size: ${formatCss}; margin: 0.6in; }</style></head>`);
+  }
+  await writeFile(tmpHtmlPath, styledHtml, 'utf-8');
+
   try {
-    try {
-      browser = await launchBrowser({ headless: true });
-      return await renderInPage(browser, html, outputPath, opts);
-    } catch (browserError) {
-      console.warn(`⚠️  Browser PDF failed (${browserError.message}); falling back to pandoc/xelatex...`);
-      return await renderWithPandoc(html, outputPath, opts);
-    }
+    await runChromeUse(['open', `file://${tmpHtmlPath}`, '--launch']);
+    await runChromeUse(['wait', '1500']);
+    await runChromeUse(['pdf', outputPath]);
   } finally {
-    if (browser) {
-      await browser.close().catch((err) => {
-        console.warn(`⚠️  Browser cleanup failed: ${err.message}`);
-      });
+    await unlink(tmpHtmlPath).catch(() => {});
+    try { await runChromeUse(['close']); } catch { /* ignore */ }
+  }
+
+  if (!existsSync(outputPath)) {
+    throw new Error('chrome-use failed to produce PDF output');
+  }
+
+  const pdfBuffer = await readFile(outputPath);
+  let pageCount = 1;
+  try {
+    pageCount = countRenderedPdfPages(pdfBuffer);
+  } catch {
+    try {
+      const info = execFileSync('pdfinfo', [outputPath], { stdio: ['pipe', 'pipe', 'ignore'] }).toString();
+      pageCount = Number(info.match(/^Pages:\s+(\d+)/m)?.[1] || 1);
+    } catch {
+      pageCount = 1;
     }
+  }
+
+  enforcePageBudget(pageCount, {
+    maxPages: opts.maxPages ?? 2,
+    strictPages: opts.strictPages ?? false,
+  });
+
+  console.log(`✅ PDF generated: ${outputPath}`);
+  console.log(`📊 Pages: ${pageCount}`);
+  console.log(`📦 Size: ${(pdfBuffer.length / 1024).toFixed(1)} KB`);
+
+  try {
+    updatePDFManifest(opts.reportNum, outputPath, opts.inputPath, format, opts.artifactKind || 'cv');
+    console.log(`🔗 Manifest: data/pdf-index.tsv updated${opts.reportNum ? ` (report ${opts.reportNum})` : ' (no --report given)'}`);
+  } catch (err) {
+    console.error(`⚠️  Manifest update failed: ${err.message}`);
+  }
+
+  return { outputPath, pageCount, size: pdfBuffer.length };
+}
+
+export async function renderHtmlToPdf(html, outputPath, opts = {}) {
+  try {
+    return await renderWithChromeUse(html, outputPath, opts);
+  } catch (browserError) {
+    console.warn(`⚠️  chrome-use PDF failed (${browserError.message}); falling back to pandoc/xelatex...`);
+    return await renderWithPandoc(html, outputPath, opts);
   }
 }
 
@@ -2209,40 +2274,17 @@ async function renderInPage(browser, html, outputPath, opts = {}) {
  * @returns {Promise<Array<{outputPath: string, ok: boolean, pageCount?: number, size?: number, error?: string}>>}
  */
 export async function renderBatch(entries, opts = {}) {
-  const launchBrowser = opts.launchBrowser || ((options) => chromium.launch(options));
   const results = [];
-  let browser = null;
-  try {
+  for (const entry of entries) {
     try {
-      browser = await launchBrowser({ headless: true });
+      const r = await renderHtmlToPdf(entry.html, entry.outputPath, { ...opts, ...entry });
+      results.push({ outputPath: entry.outputPath, ok: true, pageCount: r.pageCount, size: r.size });
     } catch (err) {
-      // A shared-browser launch failure is fatal to every document, but it must
-      // NOT escape as an uncaught throw: record a failed result for each entry so
-      // runBatchFromManifest still writes a complete results manifest and takes
-      // the existing non-zero exit path, instead of crashing before either (#2384).
-      console.error(`❌ Batch browser launch failed: ${err.message}`);
-      for (const entry of entries) {
-        results.push({ outputPath: entry.outputPath, ok: false, error: `browser launch failed: ${err.message}` });
-      }
-      return results;
-    }
-    for (const entry of entries) {
-      try {
-        const r = await renderInPage(browser, entry.html, entry.outputPath, entry);
-        results.push({ outputPath: entry.outputPath, ok: true, pageCount: r.pageCount, size: r.size });
-      } catch (err) {
-        console.error(`❌ Batch entry failed (${entry.outputPath}): ${err.message}`);
-        results.push({ outputPath: entry.outputPath, ok: false, error: err.message });
-      }
-    }
-    return results;
-  } finally {
-    if (browser) {
-      await browser.close().catch((err) => {
-        console.warn(`⚠️  Browser cleanup failed: ${err.message}`);
-      });
+      console.error(`❌ Batch entry failed (${entry.outputPath}): ${err.message}`);
+      results.push({ outputPath: entry.outputPath, ok: false, error: err.message });
     }
   }
+  return results;
 }
 
 const isMain = isMainModule(import.meta.url);

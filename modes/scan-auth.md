@@ -1,6 +1,6 @@
 # Mode: scan-auth — Authenticated Portal Scanner
 
-Scan job portals that require login (LinkedIn, Naukri, Indeed, Instahyre) using persistent browser sessions managed via agent-browser.
+Scan job portals that require login (LinkedIn, Naukri, Indeed, Instahyre) using persistent browser sessions managed via chrome-use.
 
 **Requires:** `node scan-auth.mjs --login <portal>` first (one-time manual login).
 
@@ -14,7 +14,7 @@ node scan-auth.mjs --login linkedin
 
 - Opens visible browser to portal login page
 - User logs in manually
-- Session persisted to `~/.agent-browser/sessions/{portal}-default.json`
+- Session persisted to `~/.chrome-use/sessions/{portal}-default.json`
 - Subsequent runs reuse the session automatically
 
 ### Run Scan
@@ -75,9 +75,9 @@ title_filter:
 
 ## How it Works
 
-1. **agent-browser** with `--session-name {portal}` auto-saves cookies/localStorage
+1. **chrome-use** with `--session-name {portal}` auto-saves cookies/localStorage
 2. Reuses same session across runs (no re-login needed)
-3. Scrapes job listings via XPath selectors in headless-ish mode
+3. Scrapes job listings via XPath/CSS selectors in headless-ish mode
 4. Applies title filter from `portals.yml`
 5. Deduplicates against `data/scan-history.tsv` and `data/pipeline.md`
 6. Appends new offers to `pipeline.md`
@@ -86,22 +86,20 @@ title_filter:
 
 | Layer | Mechanism | Location |
 |-------|-----------|----------|
-| Browser cookies | agent-browser native | `~/.agent-browser/sessions/{portal}-default.json` |
+| Browser cookies | chrome-use native | `~/.chrome-use/sessions/{portal}-default.json` |
 | career-ops metadata | `.sessions/{portal}/state.json` | project root |
 
 **LinkedIn tip:** Sessions typically survive weeks/months until LinkedIn invalidates server-side. If `--status` shows expired, just re-run `--login linkedin` (no need to re-configure).
 
 ## Anti-Detection
 
-For aggressive portals (LinkedIn is the toughest), use the `agent-browser-stealth` fork:
+`chrome-use` connects directly to your local Chrome daemon or launches an isolated session with anti-detection and fingerprint persistence.
 
 ```bash
-npm install -g agent-browser-stealth
-abs install
-# Then use `abs` instead of `agent-browser` in scan-auth.mjs
+chrome-use --version
+# Configure in environment if needed:
+export BROWSER_CLI=chrome-use
 ```
-
-The stealth fork applies: webdriver flag masking, UA normalization, navigator.webdriver removal, WebGL fingerprint hardening.
 
 ## Delegation
 

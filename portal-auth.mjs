@@ -91,7 +91,7 @@ const PORTALS = {
   },
 };
 
-const BROWSER_CLI = process.env.BROWSER_CLI || 'agent-browser-stealth';
+const BROWSER_CLI = process.env.BROWSER_CLI || 'chrome-use';
 
 function ab(args, timeout = 60000) {
   return new Promise((resolve, reject) => {
@@ -127,7 +127,11 @@ function statePath(portal) {
 }
 
 function sessionFile(portal) {
-  return join(HOME, '.agent-browser', 'sessions', `${portal}-default.json`);
+  const cuPath = join(HOME, '.chrome-use', 'sessions', `${portal}-default.json`);
+  if (existsSync(cuPath)) return cuPath;
+  const abPath = join(HOME, '.agent-browser', 'sessions', `${portal}-default.json`);
+  if (existsSync(abPath)) return abPath;
+  return cuPath;
 }
 
 function loadState(portal) {
@@ -275,7 +279,7 @@ async function main() {
 
   if (!cmd || cmd === 'help') {
     console.log(`
-portal-auth.mjs — Persistent session manager (agent-browser)
+portal-auth.mjs — Persistent session manager (chrome-use)
 
 Usage:
   node portal-auth.mjs login <portal>     Login (visible browser)
@@ -285,7 +289,7 @@ Usage:
   node portal-auth.mjs login-all        Login to all portals
 
 Portals: ${Object.keys(PORTALS).join(', ')}
-Sessions: ~/.agent-browser/sessions/{portal}-default.json
+Sessions: ~/.chrome-use/sessions/{portal}-default.json
 `);
     return;
   }

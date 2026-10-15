@@ -242,33 +242,23 @@ function checkTrackedBakFiles(root) {
 }
 
 async function checkPlaywright() {
-  let chromium;
   try {
-    ({ chromium } = await import('playwright'));
+    execFileSync('chrome-use', ['--version'], { stdio: 'ignore' });
+    return { pass: true, label: 'chrome-use browser installed' };
   } catch {
-    return {
-      pass: false,
-      label: 'Playwright chromium not installed',
-      fix: 'Run: npx playwright install chromium',
-    };
-  }
-  // Validate by launching — chromium.executablePath() points at Chrome for Testing
-  // (full binary) but chromium.launch() may use the headless-shell binary, which
-  // lives at a different path and requires a separate install. Launching directly
-  // tests the exact binary the runtime uses and catches stub-installs (directory
-  // present but no binary — just ABOUT + LICENSE files).
-  let browser;
-  try {
-    browser = await chromium.launch({ headless: true });
-    return { pass: true, label: 'Playwright chromium installed' };
-  } catch {
-    return {
-      pass: false,
-      label: 'Playwright chromium not installed',
-      fix: 'Run: npx playwright install chromium',
-    };
-  } finally {
-    try { await browser?.close(); } catch { /* ignore */ }
+    let chromium;
+    try {
+      ({ chromium } = await import('playwright'));
+      const browser = await chromium.launch({ headless: true });
+      await browser.close();
+      return { pass: true, label: 'Playwright chromium installed' };
+    } catch {
+      return {
+        pass: false,
+        label: 'Browser automation tool not installed (chrome-use)',
+        fix: 'Run: npm install -g chrome-use',
+      };
+    }
   }
 }
 

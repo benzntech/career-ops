@@ -14,13 +14,15 @@
  *   5. --file pointing at a nonexistent path fails loudly (exit 1).
  *   6. message_id values are unique across appends.
  *   7. parseFileInput / normalizeCandidate work correctly as direct unit imports.
+ *   8. Interactive (stdin) mode appends one candidate.
+ *   9. Concurrent runs lose no entry and crash no writer (#4920).
  *
  * Provisions a throwaway candidates file via CAREER_OPS_REPLY_CANDIDATES and a
  * temp dir; never touches the repo's real data/reply-candidates.json.
  */
 
-import { execFileSync } from 'child_process';
-import { readFileSync, writeFileSync, mkdtempSync, existsSync } from 'fs';
+import { execFileSync, spawn, spawnSync } from 'child_process';
+import { readFileSync, writeFileSync, mkdtempSync, existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { pathToFileURL } from 'url';
@@ -205,3 +207,102 @@ console.log('8. interactive (stdin) mode — no --file flag');
   check('interactive: CLI reports success', out.includes('Appended a new reply candidate'), out);
 }
 
+
+// ---------------------------------------------------------------------------
+console.log('9. concurrent runs lose no entry and crash no writer (#4920)');
+{
+  // An agent pasting several reply emails as parallel tool calls is the
+  // realistic trigger. The append used to be an unlocked read-modify-write
+  // through a FIXED `<file>.tmp`: overlapping runs read the same array, so the
+  // later rename discarded the earlier entry, and a run could rename its
+  // sibling's temp file out from under it (ENOENT). 20 concurrent runs kept
+  // 16-19 entries.
+  const dir = tmp('paste-reply-concurrent-');
+  const candidates = join(dir, 'reply-candidates.json');
+  const N = 20;
+  for (let i = 0; i < N; i++) {
+    writeFileSync(join(dir, `email-${i}.txt`), `Subject: reply-${i}\n\nBody of reply ${i}.`);
+  }
+  // spawn(), not execFileSync() — a synchronous loop would serialize the runs
+  // and pass even against the unlocked write, proving nothing.
+  const results = await Promise.all(
+    Array.from({ length: N }, (_, i) => new Promise((res) => {
+      const p = spawn(NODE, [CLI, '--file', join(dir, `email-${i}.txt`)], {
+        cwd: ROOT,
+        env: { ...process.env, CAREER_OPS_REPLY_CANDIDATES: candidates },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      let err = '';
+      p.stderr.on('data', (chunk) => { err += chunk; });
+      // A child that cannot START emits 'error', not 'exit'. Unhandled, that
+      // throws out of the test process before any run is reported; routed
+      // here it is one more failed run, with its cause.
+      p.on('error', (e) => res({ i, code: -1, err: `spawn failed: ${e.message}` }));
+      p.on('exit', (code) => res({ i, code, err }));
+    })),
+  );
+  const losers = results.filter((r) => r.code !== 0);
+  check('every concurrent run exited cleanly', losers.length === 0, `${losers.length} non-zero exits`);
+  // Print the cause, not just the count: a lock timeout, a rename ENOENT and a
+  // parse error of a torn file all read as the same `kept=19 of 20` otherwise.
+  for (const l of losers) console.log(`      ↳ reply-${l.i} exited ${l.code}: ${l.err.trim().slice(0, 500)}`);
+
+  const arr = JSON.parse(readFileSync(candidates, 'utf8'));
+  check(`all ${N} concurrently pasted replies survive`, arr.length === N, `kept=${arr.length} of ${N}`);
+  const actual = new Set(arr.map((c) => c.subject));
+  const complete = actual.size === N && Array.from({ length: N }, (_, i) => `reply-${i}`).every((s) => actual.has(s));
+  check('no reply is duplicated or missing', complete, `actual=${[...actual].sort().join(', ')}`);
+
+  const leftovers = readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock'));
+  check('no temp file or lock directory is left behind', leftovers.length === 0, leftovers.join(', '));
+}
+
+// ---------------------------------------------------------------------------
+console.log('10. flag handling — = form, typos and a missing value are not the interactive prompt');
+{
+  // indexOf('--file') cannot see `--file=path`, and an unknown flag like
+  // `--flie` matched nothing at all: both fell through to collectInteractive(),
+  // a hang on a terminal and "no subject or body text found" under a pipe.
+  const run = (args, candidates) => spawnSync(NODE, [CLI, ...args], {
+    cwd: ROOT,
+    env: { ...process.env, CAREER_OPS_REPLY_CANDIDATES: candidates },
+    input: '',
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+
+  const dir = tmp('paste-reply-flags-');
+  const emailFile = join(dir, 'email.txt');
+  writeFileSync(emailFile, 'Subject: equals form\n\nBody via the equals form.');
+
+  const eqCandidates = join(dir, 'eq.json');
+  const eq = run([`--file=${emailFile}`], eqCandidates);
+  check('--file=<path> appends like the space form', eq.status === 0 && JSON.parse(readFileSync(eqCandidates, 'utf8')).length === 1,
+    `status=${eq.status} stderr=${eq.stderr.trim().slice(0, 300)}`);
+
+  const typoCandidates = join(dir, 'typo.json');
+  const typo = run(['--flie', emailFile], typoCandidates);
+  check('a mistyped --flie exits non-zero naming the flag and prints USAGE', typo.status !== 0 && typo.stderr.includes('--flie') && typo.stderr.includes('Usage:'),
+    `status=${typo.status} stderr=${typo.stderr.trim().slice(0, 300)}`);
+  check('a mistyped flag writes no candidates file', !existsSync(typoCandidates));
+
+  const bare = run(['--file'], join(dir, 'bare.json'));
+  check('a bare --file exits non-zero with the missing-value message', bare.status !== 0 && bare.stderr.includes('--file requires a value'),
+    `status=${bare.status} stderr=${bare.stderr.trim().slice(0, 300)}`);
+
+  const emptyEq = run(['--file='], join(dir, 'empty.json'));
+  check('an empty --file= exits non-zero with the missing-value message', emptyEq.status !== 0 && emptyEq.stderr.includes('--file requires a value'),
+    `status=${emptyEq.status} stderr=${emptyEq.stderr.trim().slice(0, 300)}`);
+
+  // The empty separated operand is as missing as the empty equals form, and is
+  // reported ahead of --help instead of printing the help at exit 0.
+  const emptySep = run(['--file', ''], join(dir, 'empty-sep.json'));
+  check('an empty --file "" exits non-zero with the missing-value message', emptySep.status !== 0 && emptySep.stderr.includes('--file requires a value'),
+    `status=${emptySep.status} stderr=${emptySep.stderr.trim().slice(0, 300)}`);
+  const emptySepHelp = run(['--file', '', '--help'], join(dir, 'empty-sep-help.json'));
+  check('an empty --file "" before --help is not a successful help', emptySepHelp.status !== 0 && emptySepHelp.stderr.includes('--file requires a value') && emptySepHelp.stdout === '',
+    `status=${emptySepHelp.status} stdout=${emptySepHelp.stdout.slice(0, 80)} stderr=${emptySepHelp.stderr.trim().slice(0, 300)}`);
+  const help = run(['--help'], join(dir, 'help.json'));
+  check('a plain --help still prints usage and exits 0', help.status === 0 && help.stdout.includes('paste-reply.mjs'),
+    `status=${help.status}`);
+}

@@ -1,4 +1,4 @@
-import * as yaml from 'js-yaml';
+import { loadYaml } from './lib/yaml-document.mjs';
 
 const DEFAULT_OUTPUT_LANGUAGE = 'en';
 
@@ -33,7 +33,7 @@ function normalizeOutputLanguage(value) {
 export function describeOutputLanguage(profileYaml) {
   let profile;
   try {
-    profile = yaml.load(String(profileYaml ?? '')) || {};
+    profile = loadYaml(String(profileYaml ?? '')) || {};
   } catch {
     return { language: DEFAULT_OUTPUT_LANGUAGE, source: 'unparseable' };
   }
@@ -54,6 +54,22 @@ export function describeOutputLanguage(profileYaml) {
  */
 export function parseOutputLanguage(profileYaml) {
   return describeOutputLanguage(profileYaml).language;
+}
+
+/**
+ * language.modes_dir as written: absent, a string, or a list. Resolve it with
+ * resolveEvalModeFiles() in lib/eval-mode-files.mjs. An unparseable profile
+ * reads as absent, the English default, as language.output does.
+ *
+ * @param {string} profileYaml
+ * @returns {unknown}
+ */
+export function parseModesDir(profileYaml) {
+  try {
+    return loadYaml(String(profileYaml ?? ''))?.language?.modes_dir;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Build the canonical output-language rule injected into every model prompt. */

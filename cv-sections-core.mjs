@@ -31,6 +31,15 @@
 // to match against `undefined`. Awards, by contrast, is defined for both
 // formats.
 //
+// The professional summary (#5019) is optional too: some house styles leave it
+// out and open on the experience bullets. It is the one section held as text
+// rather than as a list of entries, so isEmptySection() treats blank and
+// whitespace-only text as empty. The LaTeX template has no summary, so it is
+// html-only. It is also the first section in every shipped HTML template, so
+// it uses the marker-only boundary described for Skills below. In a template
+// with no marker after the summary, an end-of-input fallback would take the
+// whole CV with it.
+//
 // ── The Skills sentinel: part of the template contract ───────────────────────
 //
 // Skills is the LAST section in every shipped template, which makes it the one
@@ -96,6 +105,9 @@ const TEX_BOUNDARY = String.raw`(?=%{4,}\s|$)`;
 // a marker, so these stop at the `<!-- END -->` / `%%%% END %%%%` sentinel when
 // Skills is last and at the next section's marker when it is not. See "The
 // Skills sentinel" above before changing these, and never add an `|$` branch.
+// The HTML summary uses the same marker-only shape for the same reason: it sits
+// first, so a template with no marker after it must keep its bare header. It
+// differs in one respect, HTML_SECTION_ONLY below, which does not stop at END.
 //
 // The LaTeX one anchors the banner to the start of a line (hence the `m` flag on
 // the pattern that uses it). Without `^`, dropping the `|$` branch lets the
@@ -106,10 +118,15 @@ const TEX_BOUNDARY = String.raw`(?=%{4,}\s|$)`;
 // far, so a narrow fixture will not catch a regression here — the fixtures in
 // tests/cv-optional-sections.test.mjs use the shipped 28-wide banner on purpose.
 const HTML_END_SENTINEL = String.raw`(?=<!--\s+[A-Z][A-Z ]*-->)`;
+// The summary's own boundary: a following SECTION marker only. `<!-- END -->`
+// is a marker but not a section, and a template may put it after an unmarked
+// {{EXPERIENCE}}, so stopping there would strip the experience with the summary.
+const HTML_SECTION_ONLY = String.raw`(?=<!--\s+(?!END\s*-->)[A-Z][A-Z ]*-->)`;
 const TEX_END_SENTINEL = String.raw`(?=^%{4,}\s)`;
 
 const PATTERNS = {
   html: {
+    summary: new RegExp(String.raw`<!--\s+PROFESSIONAL SUMMARY\s+-->[\s\S]*?` + HTML_SECTION_ONLY),
     competencies: new RegExp(String.raw`<!--\s+CORE COMPETENCIES\s+-->[\s\S]*?` + HTML_BOUNDARY),
     experience: new RegExp(String.raw`<!--\s+WORK EXPERIENCE\s+-->[\s\S]*?` + HTML_BOUNDARY),
     projects: new RegExp(String.raw`<!--\s+PROJECTS\s+-->[\s\S]*?` + HTML_BOUNDARY),
@@ -130,11 +147,125 @@ const PATTERNS = {
   },
 };
 
-export const OPTIONAL_SECTIONS = ['competencies', 'experience', 'projects', 'education', 'certifications', 'awards', 'interests', 'skills'];
+export const OPTIONAL_SECTIONS = ['summary', 'competencies', 'experience', 'projects', 'education', 'certifications', 'awards', 'interests', 'skills'];
 
+// ── The marker-shape fail-safe ───────────────────────────────────────────────
+//
+// The boundaries above recognise one marker shape: an all-caps comment with
+// spaces (`<!-- WORK EXPERIENCE -->`) or a banner followed by whitespace
+// (`%%%%  Experience  %%%%`). A template that writes the SAME section marker a
+// different way — `<!--Skills-->`, `<!--SKILLS-->`, `<!-- Core Competencies -->`,
+// `%%%%Experience%%%%` — passes cv-templates.mjs (which validates required
+// placeholders, not marker shapes) and is a legitimate custom template. Its
+// marker simply is not a boundary, so the lookahead falls through to the `$`
+// branch and the strip runs to end of input: every section after the empty one
+// is deleted, closing tags included, and the CV is truncated rather than
+// cosmetically wrong.
+//
+// The marker contract is not the thing to loosen here: a boundary that stopped
+// at any comment would stop at an ordinary note inside a section body and leave
+// half the markup behind (the failure mode the all-caps rule exists to prevent).
+// Instead the strip refuses to delete a run that swallows another section this
+// payload populates. The section then keeps its bare header — the documented
+// cosmetic outcome — and the rest of the document survives. A template whose
+// markers are all recognised never reaches this check, so shipped templates
+// behave exactly as before.
+//
+// The tokens mirror HTML_SECTION_SLOTS in build-cv-html.mjs. They are the HTML
+// half of the check; the LaTeX half has no placeholders and relies on the start
+// markers alone.
+const HTML_SECTION_TOKENS = {
+  summary: 'SUMMARY_TEXT',
+  competencies: 'COMPETENCIES',
+  experience: 'EXPERIENCE',
+  projects: 'PROJECTS',
+  education: 'EDUCATION',
+  certifications: 'CERTIFICATIONS',
+  awards: 'AWARDS',
+  interests: 'INTERESTS',
+  skills: 'SKILLS',
+};
+
+// The section titles the patterns above are built from, so the fail-safe can
+// look for a following section written in ANY marker shape: case and spacing
+// are what a custom template varies, and both are forgiven here. LaTeX titles
+// differ from the HTML ones (cv-template.tex banners say `Experience` and
+// `Technical Skills`), which is why this is a table per format and not derived
+// from OPTIONAL_SECTIONS.
+const SECTION_TITLES = {
+  html: {
+    summary: 'PROFESSIONAL SUMMARY',
+    competencies: 'CORE COMPETENCIES',
+    experience: 'WORK EXPERIENCE',
+    projects: 'PROJECTS',
+    education: 'EDUCATION',
+    certifications: 'CERTIFICATIONS',
+    awards: 'AWARDS',
+    interests: 'INTERESTS',
+    skills: 'SKILLS',
+  },
+  tex: {
+    experience: 'Experience',
+    projects: 'PROJECTS',
+    education: 'Education',
+    awards: 'AWARDS',
+    skills: 'Technical Skills',
+  },
+};
+
+// The start marker of `section` in `format`, written however a template may
+// write it: any casing, any spacing inside the comment or banner. Only the
+// opening half is required: a boundary that overran can end in the middle of
+// the next marker (a LaTeX banner's trailing `%%%%` is itself a valid boundary
+// when a newline follows it), so demanding a complete marker would miss exactly
+// the overrun this check exists to catch.
+function looseStartMarker(format, section) {
+  const title = SECTION_TITLES[format]?.[section];
+  if (!title) return null;
+  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return format === 'html'
+    ? new RegExp(`<!--\\s*${escaped}\\b`, 'i')
+    : new RegExp(`%{4,}\\s*${escaped}\\b`, 'i');
+}
+
+// The markup that closes the document. A strip whose block contains it is not
+// removing a section, it is removing the end of the file: the truncated CV the
+// Skills sentinel note in the header says must never happen. A section that is
+// last in a template has no following marker to stop at, so it keeps its bare
+// header rather than taking the closing tags with it.
+const CLOSING_SKELETON = {
+  html: /<\/(?:body|html)\s*>/i,
+  tex: /\\end\s*\{document\}/,
+};
+
+// Would removing `block` take another populated section, or the end of the
+// document, with it?
+function swallowsPopulatedSection(block, section, payload, format) {
+  if (CLOSING_SKELETON[format]?.test(block)) return true;
+  for (const other of OPTIONAL_SECTIONS) {
+    if (other === section || isEmptySection(payload, other)) continue;
+    if (format === 'html' && block.includes(`{{${HTML_SECTION_TOKENS[other]}}}`)) return true;
+    // A start marker inside the block is the same evidence as the placeholder:
+    // the boundary overran into the next section instead of stopping at it.
+    const marker = looseStartMarker(format, other);
+    if (marker && marker.test(block)) return true;
+  }
+  return false;
+}
+
+// Sections whose payload value is text rather than a list of entries.
+const TEXT_SECTIONS = new Set(['summary']);
+
+// A list is empty when it has no entries. stripEmptyRenderedSections() hands
+// every section in as a list, text sections included, so that check runs first.
+// Text is empty when it would render nothing: absent, blank, whitespace-only,
+// or a structural value escapeHtml() prints as ''. A number still renders, 0
+// included, so it counts as content.
 export function isEmptySection(payload, section) {
-  const entries = payload?.[section];
-  return !Array.isArray(entries) || entries.length === 0;
+  const value = payload?.[section];
+  if (Array.isArray(value)) return value.length === 0;
+  if (TEXT_SECTIONS.has(section)) return value == null || typeof value === 'object' || String(value).trim() === '';
+  return true;
 }
 
 // Remove every optional section that has no entries in `payload`. Returns the
@@ -150,8 +281,11 @@ export function stripEmptySections(template, payload, format) {
     if (isEmptySection(payload, section)) {
       // A non-matching pattern is a no-op here by design — see the Skills
       // sentinel note above: no sentinel means no strip, never a fallback to
-      // a looser boundary.
-      out = out.replace(pattern, '');
+      // a looser boundary. The same reasoning decides a match that would take
+      // another populated section with it: keep the section, do not truncate
+      // the document. See "The marker-shape fail-safe" above.
+      out = out.replace(pattern, (block) =>
+        (swallowsPopulatedSection(block, section, payload, format) ? block : ''));
     }
   }
   return out;

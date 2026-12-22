@@ -97,7 +97,8 @@ console.log('\n--- 3. compressSharedContext — P2 removal ---');
 const p2Result = compressSharedContext(SHARED_STUB, 9999);
 ok('P2 removed: Voice DNA', p2Result.removed.includes('Voice DNA (writing guardrail)'));
 ok('P2 removed: Writing Style Calibration', p2Result.removed.includes('Writing Style Calibration'));
-ok('P2 removed: Sources of Truth', p2Result.removed.includes('Sources of Truth (EXCLUSIVE)'));
+ok('Sources of Truth preserved under exhaustive compression', p2Result.compressed.includes('## Sources of Truth (EXCLUSIVE)'));
+ok('Sources of Truth never listed as removed', !p2Result.removed.includes('Sources of Truth (EXCLUSIVE)'));
 
 // ============================================================================
 // 4. compressSharedContext — priority ordering (P2 before P1)
@@ -149,6 +150,8 @@ ok('under budget: overBudget is false', !underBudget.budgetReport.overBudget);
 ok('under budget: contextBody contains _shared.md', underBudget.contextBody.includes('SYSTEM CONTEXT'));
 ok('under budget: contextBody contains cv.md', underBudget.contextBody.includes('CANDIDATE RESUME'));
 ok('under budget: contextBody contains JD', underBudget.contextBody.includes('JOB DESCRIPTION'));
+eq('under budget: neededMaxTokens is afterTokens + safetyMargin',
+  underBudget.budgetReport.neededMaxTokens, underBudget.budgetReport.afterTokens + 8192);
 
 // ============================================================================
 // 7. buildBudgetedPrompt — over budget (compression triggered)
@@ -170,6 +173,31 @@ ok('over budget: overBudget field is boolean', typeof overBudget.budgetReport.ov
 // P0 sections must still be present
 ok('over budget: P0 Scoring System still present', overBudget.contextBody.includes('## Scoring System'));
 ok('over budget: P0 Global Rules still present', overBudget.contextBody.includes('## Global Rules'));
+// neededMaxTokens is what a caller prints when it refuses to send an oversized
+// prompt, so it has to be a size that actually fits, not just a bigger number.
+// A long CV cannot be compressed away, so these stay over budget.
+const LONG_CV = 'Senior Engineer. '.repeat(200);
+const tightInputs = {
+  sharedContent: SHARED_STUB,
+  ofertaContent: 'Evaluate job offers.',
+  cvContent: LONG_CV,
+  jdText: 'We are hiring a Senior Engineer.',
+  safetyMargin: 100,
+};
+const tight = buildBudgetedPrompt({ ...tightInputs, maxTokens: 400 });
+ok('over budget after compression: overBudget is true', tight.budgetReport.overBudget);
+const tightRefit = buildBudgetedPrompt({ ...tightInputs, maxTokens: tight.budgetReport.neededMaxTokens });
+ok('over budget after compression: rerunning at neededMaxTokens fits', !tightRefit.budgetReport.overBudget);
+// With an explicit output cap the budget keeps 12% back for estimator error, so
+// the inverse has to divide it out again; the same rerun-at-that-size check.
+const capped = buildBudgetedPrompt({ ...tightInputs, maxTokens: 600, outputTokens: 200 });
+ok('output cap: the 600-token window is over budget', capped.budgetReport.overBudget);
+const cappedRefit = buildBudgetedPrompt({
+  ...tightInputs,
+  maxTokens: capped.budgetReport.neededMaxTokens,
+  outputTokens: 200,
+});
+ok('output cap: rerunning at neededMaxTokens fits', !cappedRefit.budgetReport.overBudget);
 
 // ============================================================================
 // 8. buildBudgetedPrompt — noCompress flag
@@ -266,6 +294,11 @@ if (!existsSync(sharedPath)) {
   console.log('  SKIP: modes/_shared.md not found (expected in CI without checkout)');
 } else {
   const sharedRaw = readFileSync(sharedPath, 'utf-8');
+  const truthSection = sharedRaw.match(/^## Sources of Truth[^\n]*\n[\s\S]*?(?=^## |$(?![\s\S]))/m)?.[0];
+  const exhausted = compressSharedContext(sharedRaw, Number.MAX_SAFE_INTEGER);
+  ok('real source-of-truth rules survive exhausted budget verbatim', Boolean(truthSection) && exhausted.compressed.includes(truthSection));
+  const constrained = buildBudgetedPrompt({ sharedContent: sharedRaw, cvContent: 'Synthetic CV', jdText: 'Synthetic JD', maxTokens: 1, safetyMargin: 0 });
+  ok('assembled evaluator retains source-of-truth rules when still over budget', Boolean(truthSection) && constrained.contextBody.includes(truthSection) && constrained.budgetReport.overBudget);
   // Extract all ## Heading names from the file
   const headingRe = /^## (.+)$/gm;
   const fileHeadings = new Set();

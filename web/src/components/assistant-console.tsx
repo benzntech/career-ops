@@ -1,24 +1,33 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import { Send, X, Loader2, Settings, RotateCcw, ArrowUpRight, Sparkles, Maximize2, Minimize2 } from "lucide-react";
+import { Send, X, Loader2, Settings, RotateCcw, ArrowUpRight, Sparkles, Maximize2, Minimize2, ChevronDown, Check, Trash2 } from "lucide-react";
 import { CoMark } from "@/components/co-mark";
 import { useJobs } from "@/components/jobs/job-store";
 import { usePipeline } from "@/components/pipeline/pipeline-provider";
 import { useApply } from "@/components/apply/apply-provider";
 import { useExplore } from "@/components/explore/explore-provider";
+import { workerBatchSummary, workerDetailsLabel } from "@/lib/worker-feedback.mjs";
 import { WorkerCard } from "@/components/jobs/worker-card";
 import { Button } from "@/components/ui/button";
+import { Modal } from "@/components/ui/modal";
 import { dispatch, type ActionCtx, type DoneInfo } from "@/app/actions/registry";
 import { estimateRunCost } from "@/lib/run-cost-estimate.mjs";
 import { scoreNum } from "@/lib/format";
+import { canOpenFollowups } from "@/lib/nav-destinations.mjs";
 import { pendingActOpenerStart } from "@/lib/act-envelope.mjs";
 import { cleanMessages } from "@/lib/assistant-history.mjs";
+import { StatusConfirmationCard, type StatusConfirmationPart } from "@/components/assistant-status-confirmation";
+import { StatusWriteError, writeAssistantStatus } from "@/lib/assistant-status-write.mjs";
+import { postAssistantWrite } from "@/lib/assistant-file-write.mjs";
 import { cn } from "@/lib/cn";
+import { CONFIG_KEY, subscribeConfig } from "@/lib/config-events.mjs";
+import { useT } from "@/components/i18n-provider";
+import { rich } from "@/lib/i18n/rich";
+import type { T } from "@/lib/i18n";
 
 // ── message model: messages are PART arrays so a live worker card can render
 // inline next to text, both fed by the single JobsProvider store ──────────────
@@ -27,10 +36,15 @@ type Part =
   | { type: "note"; text: string }
   | { type: "card"; jobId: string }
   | { type: "batch"; batchId: string; jobIds: string[] }
-  | { type: "confirm"; cid: string; summary: string; state: "pending" | "done" | "cancelled" };
+  | { type: "confirm"; cid: string; summary: string; state: "pending" | "saving" | "done" | "not-started" | "cancelled" | "failed"; message?: string; statusChange?: undefined }
+  | StatusConfirmationPart;
 type Msg = { role: "user" | "assistant"; parts: Part[] };
+type RequestFeedback = { id: number; phase: "working" | "ready" | "error"; announce: boolean };
+class ChatHistoryRefreshError extends Error {}
 
-const CONFIG_KEY = "career-ops:config";
+const loadMarkdown = () => import("@/components/assistant-markdown");
+const AssistantMarkdown = lazy(loadMarkdown);
+
 const CHAT_KEY = "career-ops:chat";
 const SIZE_KEY = "career-ops:assistant-size";
 
@@ -48,13 +62,19 @@ const PANEL_CLASS: Record<PanelSize, string> = {
 // The composer grows with its content (a pasted CV, a long answer) up to a cap
 // that scales with the panel, instead of staying a one-line box that scrolls.
 const INPUT_MAX_PX: Record<PanelSize, number> = { compact: 128, wide: 240, full: 360 };
-const SIZE_LABEL: Record<PanelSize, string> = { compact: "Wider", wide: "Full screen", full: "Compact" };
+function sizeLabel(t: T, size: PanelSize): string {
+  switch (size) {
+    case "compact":
+      return t("Wider");
+    case "wide":
+      return t("Full screen");
+    case "full":
+      return t("Compact");
+  }
+}
 // back-compat shims — the old directives still work, mapped onto the registry
 const NAV_RE = /<<\s*go:\s*(\/[a-z0-9/_-]*)\s*>>/gi;
 const REMEMBER_RE = /<<\s*remember:\s*([^>]+?)\s*>>/gi;
-
-const GREETING =
-  "Hi — I'm your career-ops assistant. I can walk you through onboarding, answer questions about your pipeline, or take you where you need to go. What would you like to do?";
 
 // ── envelope parsing: act ONLY on complete <<act:ID {json}>> envelopes ────────
 function codeRanges(s: string): [number, number][] {
@@ -134,6 +154,10 @@ function msgText(m: Msg): string {
 }
 
 export function AssistantConsole() {
+  const t = useT();
+  const greeting = t(
+    "Hi — I'm your career-ops assistant. I can walk you through onboarding, answer questions about your pipeline, or take you where you need to go. What would you like to do?",
+  );
   const [open, setOpen] = useState(false);
   const [cliId, setCliId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Msg[]>([]);
@@ -142,16 +166,79 @@ export function AssistantConsole() {
   const [chatPending, setChatPending] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [chatWarnings, setChatWarnings] = useState<{ id: string; error: string }[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [isEditingTitle, setIsEditingTitle] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const historyRef = useRef<HTMLDivElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const titleEditorActive = useRef(false);
+  const historyListId = useId();
   const activeChat = useRef<{ id: string; revision: number; title?: string }>({ id: "", revision: 0 });
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const savedSnapshot = useRef("");
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  // Identifies this page's saves, so the server can tell its own lost save from another tab's.
+  const writerId = useRef("");
+  const saveSeq = useRef(0);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [requestFeedback, setRequestFeedback] = useState<RequestFeedback | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const requestSequence = useRef(0);
+  const lastAnnounced = useRef("");
+  const openRef = useRef(open);
+  openRef.current = open;
+  const latestReplyRef = useRef<HTMLDivElement>(null);
+  const feedbackId = useId();
+  const latestReplyIndex = messages.findLastIndex((m) => m.role === "assistant");
+  const latestReply = messages[latestReplyIndex];
+  const pendingConfirmations = messages.reduce((count, m) => count + (m.role === "assistant" ? m.parts.filter((p) => p.type === "confirm" && p.state === "pending").length : 0), 0);
+  const confirmationText = pendingConfirmations
+    ? ` ${t.n(pendingConfirmations, "{n} action needs confirmation.", "{n} actions need confirmation.")}`
+    : "";
+  const feedbackText = requestFeedback?.phase === "working" ? `${t("Processing your request.")}${confirmationText}`
+    : requestFeedback?.phase === "error" ? t("Request failed. Review the error.")
+    : requestFeedback?.phase === "ready" ? `${t("Reply ready.")}${confirmationText}` : "";
+
+  // Only request transitions notify. Tokens, card decisions and history mounts
+  // do not. Mark closed-panel events consumed so reopening never replays them.
+  useEffect(() => {
+    if (!requestFeedback) return;
+    const event = `${requestFeedback.id}:${requestFeedback.phase}`;
+    if (lastAnnounced.current === event) return;
+    lastAnnounced.current = event;
+    setAnnouncement(openRef.current && requestFeedback.announce ? feedbackText : "");
+  }, [requestFeedback, feedbackText]);
+  useEffect(() => { if (!open) setAnnouncement(""); }, [open]);
   const router = useRouter();
   const pathname = usePathname();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const openerRef = useRef<HTMLButtonElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const focusOnOpen = useRef(false);
+  const focusOnClose = useRef(false);
+  const panelTitleId = useId();
+  const inputId = useId();
+  const inputHelpId = `${inputId}-help`;
+
+  function openAssistant(trigger?: HTMLElement) {
+    // Reopening an already visible assistant must not interrupt the user.
+    if (!panelRef.current) {
+      const source = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      returnFocusRef.current = source === document.body ? null : source;
+      focusOnOpen.current = true;
+    }
+    setOpen(true);
+  }
+  function closeAssistant() {
+    focusOnClose.current = !!panelRef.current?.contains(document.activeElement);
+    openRef.current = false;
+    setAnnouncement("");
+    setOpen(false);
+  }
 
   const { jobs, startJob } = useJobs();
   const pipeline = usePipeline();
@@ -169,6 +256,7 @@ export function AssistantConsole() {
   exploreRef.current = explore;
   const handledRef = useRef<Set<string>>(new Set());
   const confirmRuns = useRef<Map<string, () => DoneInfo>>(new Map());
+  const statusRuns = useRef(new Map<string, { run?: () => Promise<DoneInfo>; pending: boolean; settled: boolean }>());
 
   // panel size: restored on mount (client-only, so SSR markup never mismatches),
   // persisted on change
@@ -203,7 +291,25 @@ export function AssistantConsole() {
     if (input) el.style.height = `${Math.min(el.scrollHeight, INPUT_MAX_PX[size])}px`;
   }, [input, size, open]);
 
-  // selected CLI from Config (reacts to changes in other tabs)
+  useLayoutEffect(() => {
+    if (open && focusOnOpen.current) {
+      focusOnOpen.current = false;
+      // A removed Ask button leaves focus on body. Preserve any newer focus.
+      if (document.activeElement !== document.body && document.activeElement !== returnFocusRef.current) return;
+      const target = inputRef.current && !inputRef.current.disabled
+        ? inputRef.current
+        : panelRef.current?.querySelector<HTMLElement>('a[href="/config"]');
+      target?.focus();
+    } else if (!open && focusOnClose.current) {
+      focusOnClose.current = false;
+      if (document.activeElement !== document.body) return;
+      const trigger = returnFocusRef.current;
+      const usable = trigger?.isConnected && trigger.getClientRects().length > 0 && !trigger.matches(":disabled, [inert], [inert] *");
+      (usable ? trigger : openerRef.current)?.focus();
+    }
+  }, [open]);
+
+  // Selected CLI from Config, including saves in this tab.
   useEffect(() => {
     function read() {
       try {
@@ -214,14 +320,31 @@ export function AssistantConsole() {
       }
     }
     read();
-    window.addEventListener("storage", read);
-    return () => window.removeEventListener("storage", read);
+    return subscribeConfig(window, read);
   }, []);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (historyRef.current && !historyRef.current.contains(e.target as Node)) {
+        setHistoryOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [historyOpen]);
+
+  useEffect(() => {
+    if (isEditingTitle) {
+      titleInputRef.current?.focus();
+      titleInputRef.current?.select();
+    }
+  }, [isEditingTitle]);
 
   async function chatRequest(url: string, init?: RequestInit) {
     const response = await fetch(url, init);
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Conversation request failed");
+    if (!response.ok) throw new Error(data.error || t("Conversation request failed"));
     return data;
   }
   async function refreshChats() {
@@ -234,7 +357,7 @@ export function AssistantConsole() {
     let snapshot: Msg[];
     try { snapshot = cleanMessages(messagesRef.current) as Msg[]; }
     catch (e) {
-      const error = e instanceof Error ? e : new Error("Conversation could not be saved");
+      const error = e instanceof Error ? e : new Error(t("Conversation could not be saved"));
       setSaveError(error.message);
       return Promise.reject(error);
     }
@@ -245,15 +368,19 @@ export function AssistantConsole() {
       try {
         const chat = await chatRequest("/api/assistant/chats", {
           method: "PUT", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...current, ...(title ? { title } : {}), messages: snapshot }),
+          body: JSON.stringify({ ...current, writer: writerId.current ||= crypto.randomUUID(), seq: ++saveSeq.current, ...(title ? { title } : {}), messages: snapshot }),
         });
         current.revision = chat.revision;
         current.title = chat.title;
         savedSnapshot.current = encoded;
         setSaveError("");
-        await refreshChats();
+        try {
+          await refreshChats();
+        } catch (e) {
+          throw new ChatHistoryRefreshError(e instanceof Error ? e.message : t("Conversation history could not be refreshed"));
+        }
       } catch (e) {
-        setSaveError(e instanceof Error ? e.message : "Conversation was not saved");
+        setSaveError(e instanceof Error ? e.message : t("Conversation was not saved"));
         throw e;
       }
     });
@@ -297,7 +424,7 @@ export function AssistantConsole() {
         setMessages(next);
         await refreshChats();
         setChatReady(true);
-      } catch (e) { if (!cancelled) setSaveError(e instanceof Error ? e.message : "Could not load conversations"); }
+      } catch (e) { if (!cancelled) setSaveError(e instanceof Error ? e.message : t("Could not load conversations")); }
     }
     void restore();
     return () => { cancelled = true; };
@@ -318,6 +445,14 @@ export function AssistantConsole() {
     return () => document.removeEventListener("visibilitychange", save);
   }, [chatReady, chatPending]);
 
+  function finishConversationAction(update: () => void, target = '[role="combobox"]') {
+    // Commit enabled controls before focusing them. Preserve focus if the user
+    // moved elsewhere while the request was pending.
+    flushSync(update);
+    if (document.activeElement === document.body) {
+      panelRef.current?.querySelector<HTMLButtonElement>(`${target}:not(:disabled)`)?.focus();
+    }
+  }
   async function selectChat(id?: string) {
     if (busy || chatPending || !chatReady) return;
     setChatPending(true);
@@ -331,8 +466,11 @@ export function AssistantConsole() {
       setMessages(next);
       setInput("");
       confirmRuns.current.clear();
-    } catch (e) { setSaveError(e instanceof Error ? e.message : "Could not switch conversations"); }
-    finally { setChatPending(false); }
+      statusRuns.current.clear();
+      setRequestFeedback(null);
+      setAnnouncement("");
+    } catch (e) { setSaveError(e instanceof Error ? e.message : t("Could not switch conversations")); }
+    finally { finishConversationAction(() => setChatPending(false)); }
   }
   function exportChat() {
     // Export the live draft even if it exceeds the storage limits.
@@ -346,7 +484,7 @@ export function AssistantConsole() {
   }
   async function discardAndStartChat() {
     if (busy || chatPending || !chatReady) return;
-    if (!window.confirm("Discard unsaved changes and start a new conversation? Saved conversations stay on disk. Export this conversation first if you want to keep the unsaved text.")) return;
+    if (!window.confirm(t("Discard unsaved changes and start a new conversation? Saved conversations stay on disk. Export this conversation first if you want to keep the unsaved text."))) return;
     setChatPending(true);
     try {
       // Let writes already in flight finish before changing the active id.
@@ -357,18 +495,60 @@ export function AssistantConsole() {
       setMessages([]);
       setInput("");
       confirmRuns.current.clear();
+      statusRuns.current.clear();
+      setRequestFeedback(null);
+      setAnnouncement("");
       setSaveError("");
     } finally { setChatPending(false); }
   }
-  async function renameChat() {
-    const title = window.prompt("Conversation name", activeChat.current.title || "");
-    if (!title?.trim()) return;
-    setChatPending(true);
-    try { await flushChat(title.trim()); } catch { /* shown by flushChat */ }
-    finally { setChatPending(false); }
+  function startRename() {
+    const current = activeChat.current.title || chats.find(c => c.id === activeChat.current.id)?.title || "";
+    titleEditorActive.current = true;
+    setTitleDraft(current);
+    setIsEditingTitle(true);
+    setHistoryOpen(false);
   }
-  async function removeChat() {
-    if (!window.confirm("Delete this conversation?")) return;
+  function cancelRename() {
+    titleEditorActive.current = false;
+    finishConversationAction(() => setIsEditingTitle(false));
+  }
+  function commitRename(nextTitle: string, restoreFocus = false) {
+    titleEditorActive.current = false;
+    setIsEditingTitle(false);
+    const currentId = activeChat.current.id;
+    const prevTitle = activeChat.current.title || "";
+    const clean = nextTitle.trim();
+    if (!clean || clean === prevTitle) {
+      if (restoreFocus) finishConversationAction(() => setIsEditingTitle(false));
+      return;
+    }
+
+    // Optimistic UI update: instant local reflect
+    activeChat.current.title = clean;
+    setChats(prev => prev.map(c => c.id === currentId ? { ...c, title: clean } : c));
+    setChatPending(true);
+
+    void flushChat(clean)
+      .catch((error) => {
+        if (!(error instanceof ChatHistoryRefreshError)) {
+          activeChat.current.title = prevTitle;
+          setChats(prev => prev.map(c => c.id === currentId ? { ...c, title: prevTitle } : c));
+        }
+      })
+      .finally(() => {
+        if (restoreFocus) finishConversationAction(() => setChatPending(false));
+        else setChatPending(false);
+      });
+  }
+  function renameChat() {
+    startRename();
+  }
+  function removeChat() {
+    if (busy || chatPending || !activeChat.current.revision) return;
+    setDeleteModalOpen(true);
+  }
+  async function confirmDeleteChat() {
+    setDeleteModalOpen(false);
     setChatPending(true);
     try {
       await flushChat();
@@ -379,14 +559,17 @@ export function AssistantConsole() {
       messagesRef.current = [];
       setMessages([]);
       confirmRuns.current.clear();
+      statusRuns.current.clear();
+      setRequestFeedback(null);
+      setAnnouncement("");
       await refreshChats();
-    } catch (e) { setSaveError(e instanceof Error ? e.message : "Could not delete conversation"); }
-    finally { setChatPending(false); }
+    } catch (e) { setSaveError(e instanceof Error ? e.message : t("Could not delete conversation")); }
+    finally { finishConversationAction(() => setChatPending(false), `[aria-label="${t("New chat")}"]`); }
   }
 
   useEffect(() => {
-    if (open && messages.length === 0) setMessages([{ role: "assistant", parts: [{ type: "text", text: GREETING }] }]);
-  }, [open, messages.length]);
+    if (open && messages.length === 0) setMessages([{ role: "assistant", parts: [{ type: "text", text: greeting }] }]);
+  }, [open, messages.length, greeting]);
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages]);
@@ -417,24 +600,24 @@ export function AssistantConsole() {
 
   function appendCards(info: DoneInfo) {
     const ids = info.jobIds ?? [];
-    if (!ids.length) {
-      if (info.note) appendParts([{ type: "note", text: info.note }]);
-      return;
-    }
-    if (info.batchId && ids.length > 1) appendParts([{ type: "batch", batchId: info.batchId, jobIds: ids }]);
-    else appendParts(ids.map((jobId) => ({ type: "card" as const, jobId })));
+    const parts: Part[] = info.batchId && ids.length > 1
+      ? [{ type: "batch", batchId: info.batchId, jobIds: ids }]
+      : ids.map((jobId) => ({ type: "card", jobId }));
+    if (info.note) parts.push({ type: "note", text: info.note });
+    if (parts.length) appendParts(parts);
   }
 
-  function buildCtx(): ActionCtx {
+  function buildCtx(followupsEnabled: boolean, setApplyField: ActionCtx["setApplyField"]): ActionCtx {
     return {
+      followupsEnabled,
+      t,
       push: (p) => router.push(p),
       replace: (p) => router.replace(p),
       startJob,
       inbox: pipelineRef.current.inbox,
       applications: pipelineRef.current.applications,
       jobForUrl: (url) => {
-        const m = jobsRef.current.filter((j) => j.input === url).sort((a, b) => b.startedAt - a.startedAt);
-        return m[0];
+        return jobsRef.current.find((j) => j.kind === "evaluate" && j.input === url);
       },
       estimateCost: (kind, count) => estimateRunCost(jobsRef.current, kind, count),
       rememberFact: (fact) => {
@@ -444,61 +627,122 @@ export function AssistantConsole() {
           body: JSON.stringify({ fact }),
         }).catch(() => {});
       },
-      writeStatus: (n, status) => {
-        fetch("/api/status", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ n, status }),
-        })
-          .then(() => {
-            router.refresh();
-            pipelineRef.current.refetch();
-          })
-          .catch(() => {});
+      writeStatus: async (n, status) => {
+        await writeAssistantStatus(n, status);
+        router.refresh();
+        pipelineRef.current.refetch();
       },
-      setApplyField: (idOrLabel, value) => applyRef.current.setAnswer(idOrLabel, value),
+      setApplyField,
       startApply: (u) => {
         router.push("/apply");
         setTimeout(() => applyRef.current.open(u), 60);
       },
       applyExplore: (patch, opts) => exploreRef.current.applyPatch(patch, opts),
-      writeProfile: (patch) => {
-        fetch("/api/profile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) })
-          .then(() => router.refresh())
-          .catch(() => {});
-      },
-      writePortals: (roles, location) => {
-        fetch("/api/portals", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ roles, location }) }).catch(() => {});
-      },
+      // A refused or failed write must not pass for a saved one: the route
+      // answers 4xx/5xx with the reason, and resolveConfirm puts it on the card.
+      writeProfile: (patch) =>
+        postAssistantWrite("/api/profile", patch).then((failure) => {
+          if (!failure) router.refresh();
+          return failure ? t("Your profile was NOT saved: {failure}.", { failure }) : null;
+        }),
+      writePortals: (roles, location) =>
+        postAssistantWrite("/api/portals", { roles, location }).then((failure) =>
+          failure ? t("Your scan targets were NOT saved: {failure}.", { failure }) : null,
+        ),
+      writePersonalization: (patch) =>
+        postAssistantWrite("/api/personalization", patch).then((failure) => {
+          if (failure) return t("Your personalization was NOT saved: {failure}", { failure });
+          router.refresh();
+          // The onboarding panel listens for this to refetch section state.
+          window.dispatchEvent(new CustomEvent("co-onboarding-changed"));
+          return null;
+        }),
     };
   }
 
-  function runDispatch(id: string, args: Record<string, unknown>) {
-    const res = dispatch(id, args, buildCtx());
+  async function runDispatch(id: string, args: Record<string, unknown>, setApplyField: ActionCtx["setApplyField"]) {
+    const followupsEnabled = id === "navigate" && await canOpenFollowups(args?.path);
+    const res = dispatch(id, args, buildCtx(followupsEnabled, setApplyField));
     if (res.status === "done") appendCards(res);
     else if (res.status === "ignored") {
       if (res.note) appendParts([{ type: "note", text: res.note }]);
     } else if (res.status === "confirm") {
       const cid = `c-${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
-      confirmRuns.current.set(cid, res.run);
-      appendParts([{ type: "confirm", cid, summary: res.summary, state: "pending" }]);
+      if (res.statusChange) {
+        statusRuns.current.set(cid, { run: res.run, pending: false, settled: false });
+        appendParts([{ type: "confirm", cid, summary: res.summary, statusChange: res.statusChange, state: "pending" }]);
+      } else {
+        confirmRuns.current.set(cid, res.run);
+        appendParts([{ type: "confirm", cid, summary: res.summary, state: "pending" }]);
+      }
+    }
+    return res.status !== "ignored" || Boolean(res.note?.trim());
+  }
+
+  async function resolveStatusConfirm(cid: string, accept: boolean) {
+    const entry = statusRuns.current.get(cid);
+    if (!entry || entry.pending || entry.settled || !entry.run) return;
+    const update = (patch: Partial<StatusConfirmationPart>) => setMessages((ms) => ms.map((m) => ({ ...m,
+      parts: m.parts.map((p) => p.type === "confirm" && p.statusChange && p.cid === cid ? { ...p, ...patch } : p),
+    })));
+    if (!accept) {
+      entry.settled = true;
+      entry.run = undefined;
+      update({ state: "cancelled" });
+      return;
+    }
+    entry.pending = true;
+    update({ state: "saving", message: undefined, retryable: false });
+    try {
+      await entry.run();
+      entry.settled = true;
+      entry.run = undefined;
+      update({ state: "done" });
+    } catch (error) {
+      const known = error instanceof StatusWriteError;
+      const retryable = known && error.retryable;
+      entry.settled = !retryable;
+      if (!retryable) entry.run = undefined;
+      update({ state: known && !error.unconfirmed ? "failed" : "unconfirmed", retryable,
+        message: known ? error.message : t("The status change could not be confirmed. Check the current tracker status before trying again.") });
+    } finally {
+      entry.pending = false;
     }
   }
 
   function resolveConfirm(cid: string, accept: boolean) {
+    if (statusRuns.current.has(cid)) { void resolveStatusConfirm(cid, accept); return; }
     const run = confirmRuns.current.get(cid);
+    if (!run) return;
     confirmRuns.current.delete(cid);
-    const info = accept && run ? run() : null;
+    const info = accept ? run() : null;
+    // A write card stays "saving" until its write settles, so a chat saved in
+    // between records it as unconfirmed, never done. Matched by cid, so a write
+    // that settles after the user switched chats updates only the card that
+    // started it, never the chat now on screen.
+    void info?.failure
+      ?.catch(() => t("The write could not be confirmed."))
+      .then((message) => {
+        setMessages((ms) => ms.map((m) => {
+          if (!m.parts.some((p) => p.type === "confirm" && !p.statusChange && p.cid === cid)) return m;
+          const parts: Part[] = m.parts.map((p) => p.type === "confirm" && !p.statusChange && p.cid === cid
+            ? (message ? { ...p, state: "failed", message } : { ...p, state: "done", message: "✓ saved" }) : p);
+          if (!message && info.note) parts.push({ type: "note", text: info.note });
+          return { ...m, parts };
+        }));
+      });
+    const state = !accept ? "cancelled" : info?.failure ? "saving" : info?.jobIds?.length === 0 ? "not-started" : "done";
     setMessages((ms) =>
       ms.map((m) => {
         if (!m.parts.some((p) => p.type === "confirm" && p.cid === cid)) return m;
         const parts: Part[] = m.parts.map((p) =>
-          p.type === "confirm" && p.cid === cid ? { ...p, state: accept ? "done" : "cancelled" } : p,
+          p.type === "confirm" && !p.statusChange && p.cid === cid ? { ...p, state } : p,
         );
         if (info?.jobIds?.length) {
           if (info.batchId && info.jobIds.length > 1) parts.push({ type: "batch", batchId: info.batchId, jobIds: info.jobIds });
           else parts.push(...info.jobIds.map((jobId) => ({ type: "card" as const, jobId })));
         }
+        if (info?.note && !info.failure) parts.push({ type: "note", text: info.note });
         return { ...m, parts };
       }),
     );
@@ -532,28 +776,39 @@ export function AssistantConsole() {
     const text = (forced ?? input).trim();
     if (!text || busy || !cliId || !chatReady || chatPending) return;
     if (forced === undefined) setInput("");
-    const history = messages.filter((m) => msgText(m) && msgText(m) !== GREETING).map((m) => ({ role: m.role, content: msgText(m) }));
+    const history = messages.filter((m) => msgText(m) && msgText(m) !== greeting).map((m) => ({ role: m.role, content: msgText(m) }));
     const next: Msg[] = [...messages, { role: "user", parts: [{ type: "text", text }] }, { role: "assistant", parts: [{ type: "text", text: "" }] }];
     messagesRef.current = next;
     setMessages(next);
     setBusy(true);
+    const requestId = ++requestSequence.current;
+    setRequestFeedback({ id: requestId, phase: "working", announce: true });
+    let failed = false;
+    let reachedAssistant = false;
     handledRef.current = new Set();
     const shimsDone = new Set<string>();
     try {
+      // Capture the form and its editor together, before saving or streaming can yield.
+      const form = applyContext();
+      const setApplyField = form ? applyRef.current.bindAnswerEditor() : () => false;
       await flushChat();
+      reachedAssistant = true;
       const res = await fetch("/api/assistant", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, cliId, history, pageContext: describePage(pathname) + pipelineContext() + applyContext() }),
+        body: JSON.stringify({ message: text, cliId, history, pageContext: describePage(pathname) + pipelineContext() + form }),
       });
       if (!res.ok || !res.body) {
+        failed = true;
         const err = await res.json().catch(() => ({}));
-        setStreamText(`⚠️ ${err.error || "Assistant unavailable."}`);
+        setStreamText(`⚠️ ${err.error || t("Assistant unavailable.")}`);
         return;
       }
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let acc = "";
+      let display = "";
+      let hasActionOutput = false;
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -562,7 +817,7 @@ export function AssistantConsole() {
         const { complete, hidePartialFrom } = parseEnvelopes(acc);
         const cuts: [number, number][] = complete.map((e) => [e.start, e.end]);
         if (hidePartialFrom >= 0) cuts.push([hidePartialFrom, acc.length]);
-        let display = removeRanges(acc, cuts);
+        display = removeRanges(acc, cuts);
 
         // back-compat shims (strip + queue) on the cleaned text
         const shimNavs: string[] = [];
@@ -587,27 +842,37 @@ export function AssistantConsole() {
           } catch {
             continue;
           }
-          runDispatch(e.id, args);
+          hasActionOutput = await runDispatch(e.id, args, setApplyField) || hasActionOutput;
         }
         for (const p of shimNavs) {
           const k = `go:${p}`;
           if (!shimsDone.has(k)) {
             shimsDone.add(k);
-            runDispatch("navigate", { path: p });
+            hasActionOutput = await runDispatch("navigate", { path: p }, setApplyField) || hasActionOutput;
           }
         }
         for (const f of shimRems) {
           const k = `rem:${f}`;
           if (f && !shimsDone.has(k)) {
             shimsDone.add(k);
-            runDispatch("remember", { fact: f });
+            hasActionOutput = await runDispatch("remember", { fact: f }, setApplyField) || hasActionOutput;
           }
         }
       }
-      if (!acc.trim()) setStreamText("_(no output — is the CLI authenticated?)_");
-    } catch {
-      setStreamText("⚠️ Connection error.");
+      // Hidden/truncated envelopes are wire data, not a usable reply. A valid
+      // action-only response still counts, without approving its confirmation.
+      if (!display.trim() && !hasActionOutput) {
+        failed = true;
+        setStreamText(t("_(no output — is the CLI authenticated?)_"));
+      }
+    } catch (error) {
+      failed = true;
+      setStreamText(reachedAssistant ? t("⚠️ Connection error.") : t("⚠️ Request not sent: {error}", {
+        error: error instanceof Error ? error.message : t("conversation could not be saved"),
+      }));
     } finally {
+      // flushChat already exposes save failures via its existing alert.
+      setRequestFeedback({ id: requestId, phase: failed ? "error" : "ready", announce: reachedAssistant });
       setBusy(false);
       router.refresh();
       pipelineRef.current.refetch();
@@ -620,7 +885,7 @@ export function AssistantConsole() {
   sendRef.current = send;
   useEffect(() => {
     function onOpen(e: Event) {
-      setOpen(true);
+      openAssistant();
       const msg = (e as CustomEvent).detail?.message as string | undefined;
       if (msg) setTimeout(() => sendRef.current(msg), 80);
     }
@@ -633,86 +898,255 @@ export function AssistantConsole() {
     const chips: { label: string; send: string }[] = [];
     const rep = pathname.match(/^\/pipeline\/(.+)$/);
     if (rep) {
-      chips.push({ label: "Why this score?", send: "Walk me through why this offer scored the way it did — strengths and red flags." });
-      chips.push({ label: "Should I apply?", send: "Given my profile, should I apply to this one? Be honest." });
-      chips.push({ label: "Draft a cover letter", send: "Draft a short, sharp cover letter for this role." });
+      chips.push({ label: t("Why this score?"), send: "Walk me through why this offer scored the way it did — strengths and red flags." });
+      chips.push({ label: t("Should I apply?"), send: "Given my profile, should I apply to this one? Be honest." });
+      chips.push({ label: t("Draft a cover letter"), send: "Draft a short, sharp cover letter for this role." });
       return chips;
     }
     const pending = pipeline.inbox.filter((j) => !j.done);
     if (!pipeline.applications.length && !pending.length) {
       return [
-        { label: "Help me get set up", send: "Help me get started with career-ops — what do you need from me?" },
-        { label: "Improve my CV", send: "Look at my CV and suggest the highest-impact improvements." },
+        { label: t("Help me get set up"), send: "Help me get started with career-ops — what do you need from me?" },
+        { label: t("Improve my CV"), send: "Look at my CV and suggest the highest-impact improvements." },
       ];
     }
     if (pending.length) {
       const counts = new Map<string, number>();
       for (const j of pending) counts.set(j.company, (counts.get(j.company) ?? 0) + 1);
       const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
-      if (top && top[1] > 1) chips.push({ label: `Evaluate all ${top[0]} (${top[1]})`, send: `Evaluate all the pending ${top[0]} postings in my inbox.` });
-      chips.push({ label: `Triage inbox (${pending.length})`, send: `I have ${pending.length} postings in my inbox — which should I evaluate first, and why?` });
+      if (top && top[1] > 1) chips.push({ label: t("Evaluate all {company} ({count})", { company: top[0], count: top[1] }), send: `Evaluate all the pending ${top[0]} postings in my inbox.` });
+      chips.push({ label: t("Triage inbox ({count})", { count: pending.length }), send: `I have ${pending.length} postings in my inbox — which should I evaluate first, and why?` });
     }
     const strong = pipeline.applications.filter((a) => scoreNum(a.score) >= 4.5).length;
-    if (strong) chips.push({ label: "Strong matches to act on", send: "Show me my strongest matches (4.5+) I haven't applied to yet, and tell me which to prioritise." });
-    chips.push({ label: "What should I do today?", send: "Look at my pipeline and tell me the 3 highest-leverage things I should do today." });
+    if (strong) chips.push({ label: t("Strong matches to act on"), send: "Show me my strongest matches (4.5+) I haven't applied to yet, and tell me which to prioritise." });
+    chips.push({ label: t("What should I do today?"), send: "Look at my pipeline and tell me the 3 highest-leverage things I should do today." });
     return chips.slice(0, 4);
-  }, [pathname, pipeline.inbox, pipeline.applications]);
+  }, [pathname, pipeline.inbox, pipeline.applications, t]);
 
   return (
     <>
+      <div role="status" aria-label={t("Assistant request status")} aria-live="polite" aria-atomic="true" className="sr-only">{announcement}</div>
       {!open && (
         <button
-          onClick={() => setOpen(true)}
-          className="fixed bottom-5 right-5 z-50 flex items-center justify-center gap-2 rounded-full border border-border bg-surface/90 py-1.5 pl-1.5 pr-4 shadow-lg backdrop-blur transition-colors hover:bg-surface-hover max-sm:min-h-[44px]"
-          aria-label="Open assistant"
+          ref={openerRef}
+          onClick={(e) => openAssistant(e.currentTarget)}
+          onPointerEnter={loadMarkdown}
+          onFocus={loadMarkdown}
+          className="fixed bottom-5 right-5 z-50 flex items-center justify-center gap-2 rounded-full border border-border bg-surface/90 py-1.5 pl-1.5 pr-4 shadow-lg backdrop-blur transition-colors hover:bg-surface-hover max-sm:min-h-[44px] md-tall:bottom-24 md-tall:left-3 md-tall:right-auto md-tall:max-w-[13.5rem]"
         >
           <CoMark size={26} />
-          <span className="text-sm font-medium">Ask</span>
+          <span className="text-sm font-medium">{rich(t("Ask<b> the assistant</b>"), { b: (c) => <span className="sr-only">{c}</span> })}</span>
         </button>
       )}
 
       {open && (
-        <div className={cn("fixed z-50 flex flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-2xl", PANEL_CLASS[size])}>
+        <div
+          ref={panelRef}
+          role="region"
+          aria-labelledby={panelTitleId}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && historyOpen) {
+              e.preventDefault();
+              e.stopPropagation();
+              setHistoryOpen(false);
+              return;
+            }
+            // Let composition and native select popups handle Escape first.
+            if (e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229 || (e.target instanceof HTMLElement && (e.target.closest("select") || e.target.closest('[role="combobox"]')))) return;
+            e.preventDefault();
+            e.stopPropagation();
+            closeAssistant();
+          }}
+          className={cn("fixed z-50 flex flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-2xl", PANEL_CLASS[size])}
+        >
           <header className="flex items-center gap-2.5 border-b border-border px-4 py-3">
             <CoMark size={26} />
             <div className="flex-1">
-              <div className="text-sm font-semibold tracking-tight">Assistant</div>
-              <div className="text-xs text-faint">{cliId ? `via ${cliId}` : "no CLI configured"}</div>
+              <div id={panelTitleId} className="text-sm font-semibold tracking-tight">{t("Assistant")}</div>
+              <div className="text-xs text-faint">{cliId ? t("via {cliId}", { cliId }) : t("no CLI configured")}</div>
             </div>
-            <Button variant="ghost" size="icon" onClick={cycleSize} className="text-muted" aria-label={SIZE_LABEL[size]} title={SIZE_LABEL[size]}>
+            <Button variant="ghost" size="icon" onClick={cycleSize} className="text-muted" aria-label={sizeLabel(t, size)} title={sizeLabel(t, size)}>
               {size === "full" ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
             </Button>
-            <Button variant="ghost" size="icon" onClick={() => void selectChat()} disabled={busy || chatPending || !chatReady} className="text-muted" aria-label="New chat" title="New chat">
+            <Button variant="ghost" size="icon" onClick={() => void selectChat()} disabled={busy || chatPending || !chatReady} className="text-muted" aria-label={t("New chat")} title={t("New chat")}>
               <RotateCcw className="size-4" />
             </Button>
-            <Button variant="ghost" size="icon" onClick={() => setOpen(false)} className="text-muted" aria-label="Close assistant">
+            <Button variant="ghost" size="icon" onClick={closeAssistant} className="text-muted" aria-label={t("Close assistant")}>
               <X className="size-4" />
             </Button>
           </header>
 
-          <div className="flex gap-2 border-b border-border px-4 py-2">
-            <select aria-label="Conversation history" className="min-w-0 flex-1 bg-surface text-sm" value={chats.some(c => c.id === activeChat.current.id) ? activeChat.current.id : ""} disabled={busy || chatPending || !chatReady} onChange={e => void selectChat(e.target.value || undefined)}>
-              <option value="">New chat</option>
-              {chats.map(c => <option key={c.id} value={c.id}>{c.title}</option>)}
-            </select>
-            <button className="text-xs text-muted disabled:opacity-40" disabled={busy || chatPending || !activeChat.current.revision} onClick={() => void renameChat()}>Rename</button>
-            <button className="text-xs text-muted disabled:opacity-40" disabled={busy || chatPending || !activeChat.current.revision} onClick={() => void removeChat()}>Delete</button>
+          <div className="flex items-center gap-2 border-b border-border px-4 py-2">
+            {isEditingTitle ? (
+              <div
+                className="flex min-w-0 flex-1 items-center gap-1.5"
+                onBlur={(e) => {
+                  if (titleEditorActive.current && !e.currentTarget.contains(e.relatedTarget as Node | null)) commitRename(titleDraft);
+                }}
+              >
+                <input
+                  ref={titleInputRef}
+                  type="text"
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitRename(titleDraft, true);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelRename();
+                    }
+                  }}
+                  className="min-w-0 flex-1 rounded-md border border-brand/50 bg-surface px-2.5 py-1 text-sm text-foreground focus:outline-none"
+                  placeholder={t("Conversation name")}
+                  aria-label={t("Conversation name")}
+                />
+                <button
+                  type="button"
+                  onClick={() => commitRename(titleDraft, true)}
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded text-muted transition-colors hover:text-foreground"
+                  aria-label={t("Save name")}
+                  title={t("Save name")}
+                >
+                  <Check className="size-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelRename}
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded text-muted transition-colors hover:text-foreground"
+                  aria-label={t("Cancel")}
+                  title={t("Cancel")}
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="relative min-w-0 flex-1" ref={historyRef}>
+                  <button
+                    type="button"
+                    role="combobox"
+                    aria-label={t("Conversation history")}
+                    aria-expanded={historyOpen}
+                    aria-haspopup="listbox"
+                    aria-controls={historyOpen ? historyListId : undefined}
+                    disabled={busy || chatPending || !chatReady}
+                    onClick={() => setHistoryOpen(!historyOpen)}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setHistoryOpen(true);
+                        queueMicrotask(() => {
+                          const options = historyRef.current?.querySelectorAll<HTMLElement>('[role="option"]');
+                          if (!options?.length) return;
+                          const target = e.key === "ArrowUp" ? options[options.length - 1] : options[0];
+                          target.focus();
+                        });
+                      } else if (e.key === "Escape" && historyOpen) {
+                        e.preventDefault();
+                        setHistoryOpen(false);
+                      }
+                    }}
+                    className="flex w-full items-center justify-between gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-left text-sm text-foreground transition-colors hover:border-brand/40 focus:border-brand/50 focus:outline-none disabled:opacity-40"
+                  >
+                    <span className="truncate">{chats.find(c => c.id === (chats.some(x => x.id === activeChat.current.id) ? activeChat.current.id : ""))?.title || t("New chat")}</span>
+                    <ChevronDown className={cn("size-3.5 shrink-0 text-muted transition-transform", historyOpen && "rotate-180")} />
+                  </button>
+                  {historyOpen && (
+                    <div
+                      id={historyListId}
+                      role="listbox"
+                      onKeyDown={(e) => {
+                        const options = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="option"]'));
+                        const index = options.indexOf(document.activeElement as HTMLElement);
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setHistoryOpen(false);
+                          historyRef.current?.querySelector<HTMLElement>('[role="combobox"]')?.focus();
+                        } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                          e.preventDefault();
+                          const next = e.key === "ArrowDown"
+                            ? (index + 1) % options.length
+                            : (index - 1 + options.length) % options.length;
+                          options[next]?.focus();
+                        } else if (e.key === "Home") {
+                          e.preventDefault();
+                          options[0]?.focus();
+                        } else if (e.key === "End") {
+                          e.preventDefault();
+                          options[options.length - 1]?.focus();
+                        }
+                      }}
+                      className="absolute left-0 top-full z-50 mt-1 max-h-60 w-full space-y-0.5 overflow-y-auto rounded-lg border border-border bg-surface p-1 shadow-xl"
+                    >
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={!chats.some(c => c.id === activeChat.current.id)}
+                        onClick={() => {
+                          void selectChat(undefined);
+                          setHistoryOpen(false);
+                        }}
+                        className={cn(
+                          "flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-surface-hover",
+                          !chats.some(c => c.id === activeChat.current.id) ? "bg-surface-hover/60 font-medium text-brand-text" : "text-foreground"
+                        )}
+                      >
+                        {t("New chat")}
+                      </button>
+                      {chats.map(c => {
+                        const isSelected = c.id === activeChat.current.id;
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            onClick={() => {
+                              void selectChat(c.id);
+                              setHistoryOpen(false);
+                            }}
+                            className={cn(
+                              "flex w-full items-center truncate rounded-md px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-surface-hover",
+                              isSelected ? "bg-surface-hover/60 font-medium text-brand-text" : "text-foreground"
+                            )}
+                          >
+                            <span className="truncate">{c.title}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+                <button className="text-xs text-muted transition-colors hover:text-foreground disabled:opacity-40" disabled={busy || chatPending || !activeChat.current.revision} onClick={startRename}>{t("Rename")}</button>
+                <button className="text-xs text-muted transition-colors hover:text-foreground disabled:opacity-40" disabled={busy || chatPending || !activeChat.current.revision} onClick={() => void removeChat()}>{t("Delete")}</button>
+              </>
+            )}
           </div>
-          {chatWarnings.map(warning => <div key={warning.id} role="alert" className="px-4 py-2 text-sm text-amber-600">{warning.error}. Other conversations are still available.</div>)}
-          {saveError && <div role="alert" className="space-y-2 px-4 py-2 text-sm text-amber-600">
+          {chatWarnings.map(warning => <div key={warning.id} role="alert" className="px-4 py-2 text-sm text-amber-800 dark:text-amber-400">{t("{error}. Other conversations are still available.", { error: warning.error })}</div>)}
+          {saveError && <div role="alert" className="space-y-2 px-4 py-2 text-sm text-amber-800 dark:text-amber-400">
             <p>{saveError}</p>
             {chatReady ? <div className="flex flex-wrap gap-3">
-              <button className="underline" disabled={busy || chatPending} onClick={() => void flushChat().catch(() => {})}>Retry save</button>
-              <button className="underline" disabled={busy || chatPending} onClick={exportChat}>Export conversation</button>
-              <button className="underline" disabled={busy || chatPending} onClick={() => void discardAndStartChat()}>Discard unsaved changes and start new chat</button>
-            </div> : <button className="underline" onClick={() => window.location.reload()}>Reload</button>}
+              <button className="underline" disabled={busy || chatPending} onClick={() => void flushChat().catch(() => {})}>{t("Retry save")}</button>
+              <button className="underline" disabled={busy || chatPending} onClick={exportChat}>{t("Export conversation")}</button>
+              <button className="underline" disabled={busy || chatPending} onClick={() => void discardAndStartChat()}>{t("Discard unsaved changes and start new chat")}</button>
+            </div> : <button className="underline" onClick={() => window.location.reload()}>{t("Reload")}</button>}
           </div>}
           <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
             {messages.map((m, i) => {
               const hasVisible = m.parts.some((p) => (p.type === "text" && p.text.trim()) || p.type !== "text");
               const isLast = i === messages.length - 1;
               return (
-                <div key={i} className={cn("flex", m.role === "user" ? "justify-end" : "justify-start")}>
+                <div
+                  key={i}
+                  ref={i === latestReplyIndex ? latestReplyRef : undefined}
+                  role={m.role === "assistant" ? "group" : undefined}
+                  aria-label={m.role === "assistant" ? (i === latestReplyIndex ? t("Latest assistant reply") : t("Assistant reply")) : undefined}
+                  tabIndex={m.role === "assistant" ? -1 : undefined}
+                  className={cn("flex rounded focus-visible:outline-2 focus-visible:outline-brand", m.role === "user" ? "justify-end" : "justify-start")}
+                >
                   <div
                     className={cn(
                       "max-w-[88%] rounded-2xl px-3.5 py-2 text-sm",
@@ -743,9 +1177,9 @@ export function AssistantConsole() {
                 <button
                   key={i}
                   onClick={() => send(s.send)}
-                  className="inline-flex items-center gap-1 rounded-full border border-border bg-surface/60 px-2.5 py-1 text-xs text-muted transition-colors hover:border-brand/40 hover:bg-brand-soft hover:text-brand"
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-surface/60 px-2.5 py-1 text-xs text-muted transition-colors hover:border-brand/40 hover:bg-brand-soft hover:text-brand-text"
                 >
-                  <Sparkles className="size-3 text-brand/70" />
+                  <Sparkles className="size-3 text-brand-text/70" />
                   {s.label}
                 </button>
               ))}
@@ -758,40 +1192,109 @@ export function AssistantConsole() {
               onClick={() => setOpen(false)}
               className="mx-4 mb-2 flex items-center gap-2 rounded-lg border border-border bg-surface/50 px-3 py-2 text-xs text-muted transition-colors hover:bg-surface-hover hover:text-foreground"
             >
-              <Settings className="size-3.5" /> Pick a CLI in Config to enable the assistant →
+              <Settings className="size-3.5" /> {t("Pick a CLI in Config or see how to install one on the server →")}
             </Link>
           )}
 
           <div className="border-t border-border p-3">
+            <label htmlFor={inputId} className="sr-only">{t("Message to assistant")}</label>
+            <p id={inputHelpId} className="sr-only">{t("Enter sends your message. Shift+Enter adds a new line.")}</p>
             <div className="flex items-end gap-2">
               <textarea
+                id={inputId}
+                aria-describedby={inputHelpId}
                 ref={inputRef}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                     e.preventDefault();
                     send();
                   }
                 }}
-                placeholder={cliId ? "Ask anything…" : "Configure a CLI first"}
+                placeholder={cliId ? t("Ask anything…") : t("Configure a CLI first")}
                 rows={1}
                 disabled={!cliId}
                 style={{ maxHeight: INPUT_MAX_PX[size] }}
                 className="flex-1 resize-none rounded-xl border border-border bg-surface/60 px-3 py-2 text-sm outline-none transition-colors placeholder:text-faint focus:border-brand/50 disabled:opacity-50"
               />
               <button
-                onClick={() => send()}
+                onClick={(e) => {
+                  if (document.activeElement === e.currentTarget) inputRef.current?.focus();
+                  void send();
+                }}
                 disabled={busy || chatPending || !chatReady || !input.trim() || !cliId}
                 className="rounded-xl bg-brand p-2 text-brand-foreground transition-colors hover:bg-brand-200 disabled:opacity-40"
-                aria-label="Send"
+                aria-label={t("Send")}
               >
                 {busy ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
               </button>
             </div>
+            <div className="mt-2 space-y-1 text-xs">
+              {feedbackText && <p id={feedbackId} className="text-muted">{feedbackText}</p>}
+              <div className="flex flex-wrap gap-x-3 gap-y-1">
+                {!busy && latestReply?.parts.some((p) => p.type !== "text" || p.text.trim()) && (
+                  <button type="button" aria-describedby={feedbackText ? feedbackId : undefined} onClick={() => {
+                    latestReplyRef.current?.focus({ preventScroll: true });
+                    latestReplyRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
+                  }} className="text-brand-text underline">
+                    {requestFeedback?.phase === "error" ? t("Review error") : t("Read latest reply")}
+                  </button>
+                )}
+                {pendingConfirmations > 0 && (
+                  <button type="button" onClick={() => scrollRef.current?.querySelector<HTMLElement>('[data-assistant-confirmation="pending"]')?.focus()} className="text-brand-text underline">
+                    {t("Review pending actions")}
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}
+
+      <Modal
+        isOpen={deleteModalOpen}
+        onClose={() => setDeleteModalOpen(false)}
+        labelledBy="delete-chat-title"
+        overlayClassName="z-[60] bg-black/50 backdrop-blur-sm"
+        panelClassName="max-w-md p-5"
+      >
+        <div className="space-y-3">
+          <div className="flex items-center gap-2 text-red-500 dark:text-red-400">
+            <Trash2 className="size-4 shrink-0" />
+            <h3 id="delete-chat-title" className="text-sm font-semibold text-foreground">
+              {t("Delete conversation?")}
+            </h3>
+          </div>
+          <p className="text-xs text-muted">
+            {rich(t("This will permanently remove <b>“</b>{title}<b>”</b> from disk. This cannot be undone."), {
+              title: (
+                <span className="font-medium text-foreground">
+                  {activeChat.current.title || chats.find(c => c.id === activeChat.current.id)?.title || t("this conversation")}
+                </span>
+              ),
+              b: (c) => <span className="font-medium text-foreground">{c}</span>,
+            })}
+          </p>
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setDeleteModalOpen(false)}
+              className="rounded-md border border-border px-3 py-1.5 text-xs text-muted transition-colors hover:bg-surface-hover hover:text-foreground"
+            >
+              {t("Cancel")}
+            </button>
+            <button
+              type="button"
+              onClick={() => void confirmDeleteChat()}
+              disabled={chatPending}
+              className="inline-flex items-center gap-1.5 rounded-md bg-red-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+            >
+              <Trash2 className="size-3.5" /> {t("Delete")}
+            </button>
+          </div>
+        </div>
+      </Modal>
     </>
   );
 }
@@ -807,11 +1310,14 @@ function PartView({
   onConfirm: (cid: string, accept: boolean) => void;
   onOpen: () => void;
 }) {
+  const t = useT();
   if (part.type === "text") {
     if (!part.text.trim()) return null;
     return (
       <div className="report-prose text-sm [&_*]:my-1 [&>:first-child]:mt-0 [&>:last-child]:mb-0">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{part.text}</ReactMarkdown>
+        <Suspense fallback={part.text}>
+          <AssistantMarkdown text={part.text} />
+        </Suspense>
       </div>
     );
   }
@@ -823,7 +1329,7 @@ function PartView({
     if (!job)
       return (
         <Link href={`/jobs/${part.jobId}`} className="block rounded-xl border border-border bg-surface/40 p-2.5 text-xs text-faint hover:text-foreground">
-          Worker finished earlier — open log →
+          {t("Worker finished earlier — open log →")}
         </Link>
       );
     return (
@@ -831,7 +1337,7 @@ function PartView({
         job={job}
         variant="inline"
         trailing={
-          <Link href={`/jobs/${job.id}`} className="text-faint transition-colors hover:text-brand" aria-label="Open worker">
+          <Link href={`/jobs/${job.id}`} className="text-faint transition-colors hover:text-brand-text" aria-label={workerDetailsLabel(job)}>
             <ArrowUpRight className="size-3.5" />
           </Link>
         }
@@ -839,25 +1345,24 @@ function PartView({
     );
   }
   if (part.type === "batch") {
-    const children = part.jobIds.map((id) => jobs.find((j) => j.id === id)).filter(Boolean);
-    const done = children.filter((j) => j!.status === "done").length;
+    const children = part.jobIds.map((id) => jobs.find((j) => j.id === id)).filter((j) => j != null);
     return (
       <div className="rounded-xl border border-border bg-surface/40 p-2.5">
         <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium">
-          <Sparkles className="size-3.5 text-brand" />
-          {part.jobIds.length} evaluations
+          <Sparkles className="size-3.5 text-brand-text" />
+          {t("{n} evaluations", { n: part.jobIds.length })}
           <span className="ml-auto tabular-nums text-faint">
-            {done}/{part.jobIds.length} done
+            {workerBatchSummary(children, part.jobIds.length)}
           </span>
         </div>
         <div className="space-y-1.5">
           {children.map((j) => (
             <WorkerCard
-              key={j!.id}
-              job={j!}
+              key={j.id}
+              job={j}
               variant="inline"
               trailing={
-                <Link href={`/jobs/${j!.id}`} className="text-faint transition-colors hover:text-brand" aria-label="Open worker">
+                <Link href={`/jobs/${j.id}`} className="text-faint transition-colors hover:text-brand-text" aria-label={workerDetailsLabel(j)}>
                   <ArrowUpRight className="size-3.5" />
                 </Link>
               }
@@ -868,29 +1373,66 @@ function PartView({
     );
   }
   if (part.type === "confirm") {
-    return (
-      <div className="rounded-xl border border-brand/40 bg-brand-soft p-2.5">
-        <div className="text-xs font-medium text-foreground">{part.summary}</div>
-        {part.state === "pending" ? (
-          <div className="mt-2 flex gap-2">
-            <button
-              onClick={() => onConfirm(part.cid, true)}
-              className="rounded-full bg-brand px-3 py-1 text-xs font-medium text-brand-foreground transition-colors hover:bg-brand-200"
-            >
-              Confirm
-            </button>
-            <button
-              onClick={() => onConfirm(part.cid, false)}
-              className="rounded-full border border-border px-3 py-1 text-xs text-muted transition-colors hover:bg-surface-hover hover:text-foreground"
-            >
-              Cancel
-            </button>
-          </div>
-        ) : (
-          <div className="mt-1 text-xs text-faint">{part.state === "done" ? "✓ started" : "cancelled"}</div>
-        )}
-      </div>
-    );
+    return part.statusChange ? <StatusConfirmationCard key={part.cid} part={part} onConfirm={onConfirm} />
+      : <ConfirmationCard key={part.cid} part={part} onConfirm={onConfirm} />;
   }
   return null;
+}
+
+function ConfirmationCard({ part, onConfirm }: {
+  part: Extract<Part, { type: "confirm"; statusChange?: undefined }>;
+  onConfirm: (cid: string, accept: boolean) => void;
+}) {
+  const t = useT();
+  const id = useId();
+  const summaryId = `${id}-summary`;
+  const resultId = `${id}-result`;
+  const resultRef = useRef<HTMLDivElement>(null);
+  const decisionRef = useRef<HTMLButtonElement | null>(null);
+
+  // Only continue focus from the decision control being removed. Arrival,
+  // history restoration and unrelated focus must never pull the user here.
+  useLayoutEffect(() => {
+    const decision = decisionRef.current;
+    if (part.state === "pending" || !decision) return;
+    decisionRef.current = null;
+    if (document.activeElement === decision || document.activeElement === document.body) {
+      resultRef.current?.focus();
+    }
+  }, [part.state]);
+
+  function decide(button: HTMLButtonElement, accept: boolean) {
+    decisionRef.current = document.activeElement === button ? button : null;
+    onConfirm(part.cid, accept);
+  }
+
+  return (
+    <div role="group" aria-labelledby={summaryId} data-assistant-confirmation={part.state} tabIndex={-1} className="rounded-xl border border-brand/40 bg-brand-soft p-2.5 focus-visible:outline-2 focus-visible:outline-brand">
+      <div id={summaryId} className="text-xs font-medium text-foreground">{part.summary}</div>
+      {part.state === "pending" ? (
+        <div className="mt-2 flex gap-2">
+          <button
+            aria-label={t("Confirm: {summary}", { summary: part.summary })}
+            onClick={(e) => decide(e.currentTarget, true)}
+            className="rounded-full bg-brand px-3 py-1 text-xs font-medium text-brand-foreground transition-colors hover:bg-brand-200"
+          >
+            {t("Confirm")}
+          </button>
+          <button
+            aria-label={t("Cancel: {summary}", { summary: part.summary })}
+            onClick={(e) => decide(e.currentTarget, false)}
+            className="rounded-full border border-border px-3 py-1 text-xs text-muted transition-colors hover:bg-surface-hover hover:text-foreground"
+          >
+            {t("Cancel")}
+          </button>
+        </div>
+      ) : (
+        <div ref={resultRef} tabIndex={-1} aria-labelledby={`${summaryId} ${resultId}`} className="mt-1 rounded text-xs text-faint focus-visible:outline-2 focus-visible:outline-brand">
+          <span id={resultId} role={part.state === "failed" ? "alert" : undefined} className={part.state === "failed" ? "text-red-700 dark:text-red-400" : undefined}>
+            {part.message ?? ({ done: t("✓ started"), saving: t("saving…"), failed: t("Save failed."), "not-started": t("Not started"), cancelled: t("cancelled") })[part.state]}
+          </span>
+        </div>
+      )}
+    </div>
+  );
 }

@@ -4,7 +4,7 @@
 import { pass, fail, rmSync, ROOT } from './helpers.mjs';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
-import { mkdtempSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 
 console.log('\nbrowser-extract.mjs (config + normalizers)');
@@ -16,7 +16,7 @@ try {
     resolveExtractorMode, compactText, normalizeJd, normalizeListing, parseArgs,
     workdayCxsUrl, jdHtmlToText, normalizeWorkdayJob,
     normalizeAshbyJob, normalizeGreenhouseJob, normalizeLeverJob, normalizeSmartRecruitersJob,
-    fetchJdViaKnownApi, JD_FETCHERS,
+    normalizeZohoJob, fetchJdViaKnownApi, resolveJdApi, JD_FETCHERS,
   } = mod;
 
   // resolveExtractorMode — default mcp, explicit cli, garbage → mcp, missing → mcp
@@ -160,10 +160,28 @@ try {
   } else {
     fail(`jdHtmlToText => ${JSON.stringify(html)}`);
   }
+  const commented = jdHtmlToText('<p>Pay</p><!-- salary < 100000 --><p>Benefits</p>');
+  if (commented === 'Pay\nBenefits') {
+    pass('jdHtmlToText strips a comment whose body holds an unquoted <');
+  } else {
+    fail(`jdHtmlToText comment => ${JSON.stringify(commented)}`);
+  }
   if (jdHtmlToText('&lt;p&gt;Escaped &lt;b&gt;markup&lt;/b&gt;&lt;/p&gt;') === 'Escaped markup') {
     pass('jdHtmlToText double-decodes entity-escaped markup');
   } else {
     fail(`jdHtmlToText escaped => ${JSON.stringify(jdHtmlToText('&lt;p&gt;Escaped &lt;b&gt;markup&lt;/b&gt;&lt;/p&gt;'))}`);
+  }
+  const comparison = jdHtmlToText('<p>Teams of &lt; 5 people, &gt; 2 years of experience, &lt;10 engineers and &gt;150k users.</p>');
+  if (comparison === 'Teams of < 5 people, > 2 years of experience, <10 engineers and >150k users.') {
+    pass('jdHtmlToText keeps comparison text between decoded angle brackets');
+  } else {
+    fail(`jdHtmlToText comparison => ${JSON.stringify(comparison)}`);
+  }
+  const quotedAttr = jdHtmlToText('<p title="a > b">Text</p>');
+  if (quotedAttr === 'Text') {
+    pass('jdHtmlToText strips a whole tag whose quoted attribute holds an angle bracket');
+  } else {
+    fail(`jdHtmlToText quoted attribute => ${JSON.stringify(quotedAttr)}`);
   }
   if (jdHtmlToText(null) === '' && jdHtmlToText('') === '' && jdHtmlToText(42) === '') {
     pass('jdHtmlToText returns "" for a non-string / empty body');
@@ -199,16 +217,51 @@ try {
     fail(`normalizeWorkdayJob => ${JSON.stringify(wd)}`);
   }
 
-  // canApply:false is a liveness signal and must reach the JD text.
+  // canApply:false is a closure, returned as one: no JD text a caller could
+  // score as live, and the served JD kept apart for the archive.
   const closed = normalizeWorkdayJob(
     { jobPostingInfo: { title: 'X', jobDescription: '<p>Body</p>', canApply: false } },
     'https://acme.wd5.myworkdayjobs.com/External/job/Loc/X_1',
   );
-  if (closed && closed.text.includes('Applications closed (canApply: false)')) {
-    pass('normalizeWorkdayJob surfaces canApply: false');
+  const closedNoBody = normalizeWorkdayJob({ jobPostingInfo: { title: 'X', canApply: false } }, 'https://acme.wd5.myworkdayjobs.com/External/job/Loc/X_1');
+  if (closed?.closed === true && closed.text === '' && closed.evidence === 'Workday canApply: false'
+      && closed.closedPostingText === 'Body' && closedNoBody?.closed === true) {
+    pass('normalizeWorkdayJob returns canApply: false as a structured closure, with or without a description');
   } else {
-    fail(`normalizeWorkdayJob canApply => ${JSON.stringify(closed)}`);
+    fail(`normalizeWorkdayJob canApply => ${JSON.stringify({ closed, closedNoBody })}`);
   }
+
+
+  // Actual CXS fields must survive normalization, without inventing openness.
+  const factsUrl = 'https://fictional.wd1.myworkdayjobs.com/External/job/Remote/Fictional-Manager_R123456';
+  for (const [label, supplied, value, state] of [
+    ['true', true, true, 'boolean'], ['false', true, false, 'boolean'],
+    ['absent', false, undefined, 'absent'], ['null', true, null, 'invalid'],
+    ['string', true, 'true', 'invalid'],
+  ]) {
+    const info = { title: '  Fictional Manager  ', jobDescription: '<p>Own a fictional product.</p>',
+      jobReqId: 'R123456', externalPath: '/job/Remote/Renamed-Fictional-Manager_R123456',
+      privateField: 'fictional-not-forwarded', ...(supplied ? { canApply: value } : {}) };
+    const normalized = normalizeWorkdayJob({ jobPostingInfo: info }, factsUrl);
+    const facts = normalized?.sourceFacts;
+    if (normalized?.url === factsUrl && facts?.type === 'workday-cxs' && facts.canApplyState === state
+        && facts.jobPostingInfo.title === info.title && facts.jobPostingInfo.jobReqId === 'R123456'
+        && facts.jobPostingInfo.externalPath === info.externalPath
+        && (state === 'boolean' ? facts.jobPostingInfo.canApply === value : !Object.hasOwn(facts.jobPostingInfo, 'canApply'))
+        && !JSON.stringify(facts).includes('fictional-not-forwarded') && !Object.hasOwn(facts, 'open')
+        && (value === false ? normalized.closed === true && normalized.text === ''
+          : !normalized.closed && normalized.text.includes('Own a fictional product.'))) {
+      pass(`Workday parsed ${label} canApply and actual identity fields survive without inferred open status`);
+    } else fail(`Workday ${label} source facts => ${JSON.stringify(normalized)}`);
+  }
+  const boundedFacts = normalizeWorkdayJob({ jobPostingInfo: { title: 'x'.repeat(1001), jobReqId: 'r'.repeat(301),
+    externalPath: '/' + 'p'.repeat(2048), jobDescription: '<p>Fictional description.</p>' } }, factsUrl)?.sourceFacts;
+  const controlFacts = normalizeWorkdayJob({ jobPostingInfo: { title: 'Fictional\nManager', jobReqId: 'R\u0000123',
+    externalPath: '/job/\u007f', jobDescription: '<p>Fictional description.</p>' } }, factsUrl)?.sourceFacts;
+  if (boundedFacts?.canApplyState === 'absent' && Object.keys(boundedFacts.jobPostingInfo).length === 0
+      && controlFacts?.canApplyState === 'absent' && Object.keys(controlFacts.jobPostingInfo).length === 0) {
+    pass('Workday metadata is bounded and absent canonical paths are never synthesized');
+  } else fail(`Workday malformed metadata => ${JSON.stringify({ boundedFacts, controlFacts })}`);
 
   // Anything that isn't a job payload, or carries no description, returns null
   // so the caller falls through to the browser instead of emitting an empty JD.
@@ -279,15 +332,16 @@ try {
     fail(`normalizeAshbyJob work model => ${JSON.stringify([ashbyHybrid, ashbyRemoteOnly])}`);
   }
 
-  // isListed:false is Ashby's "served but delisted" signal, the counterpart of
-  // Workday's canApply:false, and must reach the JD text.
+  // isListed:false means "available by direct link", not closed: it must reach
+  // the JD text but never set 'closed'.
   const delisted = normalizeAshbyJob(
     { jobs: [{ id: 'x', title: 'X', descriptionPlain: 'Body', isListed: false }] },
     'x',
     'https://jobs.ashbyhq.com/acme/x',
   );
   if (delisted && delisted.text.includes('Not currently listed (isListed: false)')) {
-    pass('normalizeAshbyJob surfaces isListed: false');
+    if (delisted.closed === undefined) pass('normalizeAshbyJob notes isListed: false without marking the posting closed');
+    else fail(`normalizeAshbyJob marked an unlisted posting closed: ${JSON.stringify(delisted)}`);
   } else {
     fail(`normalizeAshbyJob isListed => ${JSON.stringify(delisted)}`);
   }
@@ -387,6 +441,27 @@ try {
     fail(`normalizeSmartRecruitersJob => ${JSON.stringify(sr)}`);
   }
 
+  // The street address lives only in the structured location object (the page
+  // renders it from there), so the Location line must carry it for a commute check.
+  const srAddr = normalizeSmartRecruitersJob(
+    JSON.parse(readFileSync(join(ROOT, 'tests', 'fixtures', 'smartrecruiters-posting-address.json'), 'utf8')),
+    'https://jobs.smartrecruiters.com/ExampleHealth/744000160919709-medical-laboratory-scientist-blood-bank-full-time-days',
+  );
+  if (srAddr?.text.split('\n')[0] === 'Location: 251 E. Huron, Chicago, IL, United States') pass('normalizeSmartRecruitersJob puts the street address in front of fullLocation in the Location line');
+  else fail(`normalizeSmartRecruitersJob address => ${JSON.stringify(srAddr?.text.split('\n').slice(0, 2))}`);
+  const srAddrNoRegion = normalizeSmartRecruitersJob({ name: 'X', location: { address: '1 Main St', city: 'Bengaluru', country: 'in', fullLocation: 'Bengaluru, KA, India' }, jobAd: { sections: { jobDescription: { title: 'Job Description', text: '<p>Own the API.</p>' } } } }, 'https://x/1');
+  if (srAddrNoRegion?.text.split('\n')[0] === 'Location: 1 Main St, Bengaluru, KA, India') pass('normalizeSmartRecruitersJob keeps a region that only fullLocation carries');
+  else fail(`normalizeSmartRecruitersJob address without region => ${JSON.stringify(srAddrNoRegion?.text.split('\n')[0])}`);
+  const srAddrNoFull = normalizeSmartRecruitersJob({ name: 'X', location: { address: '1 Main St', city: 'Bengaluru', country: 'in' }, jobAd: { sections: { jobDescription: { title: 'Job Description', text: '<p>Own the API.</p>' } } } }, 'https://x/1');
+  if (srAddrNoFull?.text.split('\n')[0] === 'Location: 1 Main St, Bengaluru, in') pass('normalizeSmartRecruitersJob builds the line from fields when fullLocation is missing');
+  else fail(`normalizeSmartRecruitersJob address without fullLocation => ${JSON.stringify(srAddrNoFull?.text.split('\n')[0])}`);
+  const srAddrMulti = normalizeSmartRecruitersJob({ name: 'X', location: { address: '251 E. Huron\n  Suite 100', city: 'Chicago', fullLocation: 'Chicago, IL, United States' }, jobAd: { sections: { jobDescription: { title: 'Job Description', text: '<p>Own the API.</p>' } } } }, 'https://x/1');
+  if (srAddrMulti?.text.split('\n')[0] === 'Location: 251 E. Huron Suite 100, Chicago, IL, United States') pass('normalizeSmartRecruitersJob folds a multi-line address onto one Location line');
+  else fail(`normalizeSmartRecruitersJob multi-line address => ${JSON.stringify(srAddrMulti?.text.split('\n').slice(0, 2))}`);
+  const srNoLoc = normalizeSmartRecruitersJob({ name: 'X', location: { remote: false, hybrid: false }, jobAd: { sections: { jobDescription: { title: 'Job Description', text: '<p>Own the API.</p>' } } } }, 'https://x/1');
+  if (srNoLoc && !/Location:/.test(srNoLoc.text) && !/Chicago/.test(srNoLoc.text)) pass('normalizeSmartRecruitersJob writes no Location line and invents no city when the posting has none');
+  else fail(`normalizeSmartRecruitersJob no-location => ${JSON.stringify(srNoLoc)}`);
+
   const srNulls = [
     normalizeSmartRecruitersJob(null, 'https://x/1'),
     normalizeSmartRecruitersJob({ name: 'X' }, 'https://x/1'),
@@ -394,6 +469,55 @@ try {
   ];
   if (srNulls.every((v) => v === null)) pass('normalizeSmartRecruitersJob returns null without a description body');
   else fail(`normalizeSmartRecruitersJob nulls => ${JSON.stringify(srNulls)}`);
+
+  // A closed posting can still ship its ad. `active: false` is returned as a
+  // structured closure, the way Workday returns `canApply: false`.
+  const srAd = { sections: { jobDescription: { title: 'Job Description', text: '<p>Own the API.</p>' } } };
+  const srClosed = normalizeSmartRecruitersJob({ name: 'X', active: false, jobAd: srAd }, 'https://x/1');
+  const srOpen = normalizeSmartRecruitersJob({ name: 'X', active: true, jobAd: srAd }, 'https://x/1');
+  const srUnflagged = normalizeSmartRecruitersJob({ name: 'X', jobAd: srAd }, 'https://x/1');
+  const srClosedNoAd = normalizeSmartRecruitersJob({ name: 'X', active: false, jobAd: { sections: {} } }, 'https://x/1');
+  if (srClosed?.closed === true && srClosed.text === '' && srClosed.evidence === 'SmartRecruiters active: false'
+      && srClosed.closedPostingText.includes('Own the API.')
+      && srClosedNoAd?.closed === true
+      && srOpen?.text.includes('Own the API.') && !srOpen.closed
+      && srUnflagged?.text === srOpen.text && !srUnflagged.closed) {
+    pass('normalizeSmartRecruitersJob returns an inactive posting as a structured closure; active or unflagged ones are live JDs');
+  } else {
+    fail(`normalizeSmartRecruitersJob active flag => ${JSON.stringify({ srClosed, srOpen, srUnflagged })}`);
+  }
+
+  // normalizeZohoJob — Zoho Recruit has no JSON API; the posting page embeds
+  // the record as a JS string literal, and its Job_Description is HTML.
+  const zohoFixture = (name) => readFileSync(join(ROOT, 'tests', 'fixtures', name), 'utf8');
+  const ZOHO_URL = 'https://exampleco.zohorecruit.com/jobs/Careers/100000000001853029';
+  const zoho = normalizeZohoJob(zohoFixture('zoho-recruit-detail.html'), '100000000001853029', ZOHO_URL);
+  if (zoho
+      && zoho.url === ZOHO_URL
+      && zoho.title === 'Senior DevOps Engineer / Ruby'
+      && zoho.text.startsWith('Work model: Remote\nJob type: Full time\nSalary: 65.000 EUR-75.000 EUR\nPosted: 2026-05-14\n\n')
+      && zoho.text.includes('Senior DevOps Engineer / Ruby & Rails')
+      && zoho.text.includes("What you'll do")
+      && !zoho.text.includes('<')) {
+    pass('normalizeZohoJob reads the embedded record: HTML description to text, plus work model, salary and date');
+  } else {
+    fail(`normalizeZohoJob => ${JSON.stringify(zoho)}`);
+  }
+  const zohoLocked = normalizeZohoJob(zohoFixture('zoho-recruit-detail-locked.html'), '100000000009803001', ZOHO_URL);
+  if (zohoLocked?.closed === true && zohoLocked.text === ''
+      && zohoLocked.evidence === 'Zoho Recruit shows the posting as filled'
+      && zohoLocked.closedPostingText.includes('Location: New Britain, United States')) {
+    pass('normalizeZohoJob returns a filled posting as a structured closure');
+  } else {
+    fail(`normalizeZohoJob locked => ${JSON.stringify(zohoLocked)}`);
+  }
+  const zohoNulls = [
+    normalizeZohoJob(zohoFixture('zoho-recruit-detail.html'), '999', ZOHO_URL),
+    normalizeZohoJob(zohoFixture('zoho-recruit-detail-gone.html'), '100000000001853029', ZOHO_URL),
+    normalizeZohoJob(null, '1', ZOHO_URL),
+  ];
+  if (zohoNulls.every((v) => v === null)) pass('normalizeZohoJob returns null for another id, a removed posting, or no body');
+  else fail(`normalizeZohoJob nulls => ${JSON.stringify(zohoNulls)}`);
 
   // normalizeLeverJob — `lists` carries the labeled sections (Requirements,
   // etc.) as separate HTML blocks; dropping them loses half the JD.
@@ -439,6 +563,50 @@ try {
     pass('normalizeLeverJob appends the additional plain text after the labeled lists.');
   } else {
     fail(`normalizeLeverJob  => ${JSON.stringify(lever)}`);
+  }
+
+  const leverHtmlIntro = normalizeLeverJob(
+    { text: 'X', descriptionPlain: '', description: '<div>This position is listed on behalf of a partner.</div>', lists: [{ text: 'Requirements', content: '<li>Go</li>' }] },
+    'https://jobs.lever.co/acme/1',
+  );
+  if (leverHtmlIntro && leverHtmlIntro.text.indexOf('listed on behalf of a partner') >= 0
+      && leverHtmlIntro.text.indexOf('listed on behalf of a partner') < leverHtmlIntro.text.indexOf('Requirements')) {
+    pass('normalizeLeverJob falls back to the description HTML when descriptionPlain is empty');
+  } else {
+    fail(`normalizeLeverJob html intro => ${JSON.stringify(leverHtmlIntro)}`);
+  }
+
+  // The pay section sits between the lists and the closing copy on the
+  // rendered page. Some boards put the whole requirements block in it, so it
+  // has to come before the closing copy that compactText cuts first.
+  const leverPay = normalizeLeverJob(
+    {
+      text: 'Test Automation Engineer',
+      descriptionPlain: 'For our client we are looking for a tester.',
+      lists: [{ text: 'Tasks', content: '<li>Write tests</li>' }],
+      salaryDescriptionPlain: 'Your Profile\nStrong Selenium WebDriver experience',
+      additionalPlain: 'Why join us?',
+    },
+    'https://jobs.lever.co/acme/2',
+  );
+  const payAt = (needle) => (leverPay ? leverPay.text.indexOf(needle) : -1);
+  if (leverPay && payAt('Strong Selenium WebDriver experience') >= 0
+      && payAt('Write tests') >= 0 && payAt('Why join us?') >= 0
+      && payAt('Write tests') < payAt('Strong Selenium WebDriver experience')
+      && payAt('Strong Selenium WebDriver experience') < payAt('Why join us?')) {
+    pass('normalizeLeverJob puts the pay section between the lists and the additional text');
+  } else {
+    fail(`normalizeLeverJob pay section => ${JSON.stringify(leverPay)}`);
+  }
+
+  const leverPayHtml = normalizeLeverJob(
+    { text: 'X', descriptionPlain: 'Intro.', salaryDescriptionPlain: '', salaryDescription: '<div><b>Your Profile</b></div><ul><li>Java</li></ul>' },
+    'https://jobs.lever.co/acme/3',
+  );
+  if (leverPayHtml && leverPayHtml.text.includes('Your Profile') && leverPayHtml.text.includes('Java')) {
+    pass('normalizeLeverJob falls back to the salaryDescription HTML when salaryDescriptionPlain is empty');
+  } else {
+    fail(`normalizeLeverJob pay html => ${JSON.stringify(leverPayHtml)}`);
   }
 
   const leverNulls = [
@@ -533,6 +701,10 @@ try {
     ['workday', 'https://acme.wd5.myworkdayjobs.com/External/job/Seattle-WA/Engineer_R1234'],
     ['greenhouse-embedded', 'https://www.acme.com/careers/job?gh_jid=12345'],
     ['smartrecruiters', 'https://jobs.smartrecruiters.com/acme/744000151772990-senior-engineer'],
+    ['zoho-recruit', 'https://acme.zohorecruit.com/jobs/Careers/100000000001853029/Senior-Engineer'],
+    ['ultipro', 'https://recruiting.ultipro.com/EXA1000EXCO/JobBoard/0c8a6f9e-2b1d-4e57-9a3c-5d7f1e2b4c60/OpportunityDetail?opportunityId=5e0c2b9a-7f41-4d2e-8b6a-1c9d3e7f2a10'],
+    ['hirehive', 'https://acme.hirehive.com/backend-engineer-berlin-Ab12Cd'],
+    ['hibob', 'https://acme.careers.hibob.com/jobs/0b1c2d3e-0000-4000-8000-000000000001'],
   ];
   const routed = ATS_URL_SHAPES.map(([ats, url]) => {
     const resolved = resolveAtsApi(url);
@@ -556,6 +728,52 @@ try {
     fail(`JD_TEXT_API_ATS routing drift => ${JSON.stringify(routed)}`);
   }
 
+  // A fetcher that gives up on a response is done with its body before it
+  // returns. fetch-jd.mjs exits once nothing is left to run, and an unread body
+  // that is still arriving keeps its socket open, and with it the process.
+  // Every request here gets a 404 whose body starts arriving and never ends,
+  // as a real one would until the fetcher's abort timer cuts it off; the
+  // timers are shortened so that takes milliseconds. The redirect hops
+  // (greenhouse-embedded, the Workable share link) give up on a 404 too.
+  const DISCARD_PROBES = [
+    ...ATS_URL_SHAPES.map(([, url]) => url),
+    'https://acme.bamboohr.com/careers/38',
+    'https://himalayas.app/companies/fixture-labs/jobs/product-manager',
+    'https://apply.workable.com/fictional-employer/j/FIXTURE123/',
+    'https://apply.workable.com/j/FIXTURE123',
+  ];
+  /** @type {Record<string, {result: any, sent: number, ended: number}>} */
+  const discards = {};
+  try {
+    globalThis.setTimeout = (/** @type {any} */ fn, /** @type {any} */ ms, /** @type {any[]} */ ...rest) =>
+      realSetTimeout(fn, Math.min(ms, 20), ...rest);
+    for (const url of DISCARD_PROBES) {
+      const seen = { result: undefined, sent: 0, ended: 0 };
+      globalThis.fetch = async (/** @type {any} */ _url, /** @type {any} */ init) => {
+        seen.sent += 1;
+        const body = new ReadableStream({
+          start(stream) {
+            stream.enqueue(new TextEncoder().encode('<h1>Not Found</h1>'));
+            init?.signal?.addEventListener('abort', () => { seen.ended += 1; stream.error(init.signal.reason); });
+          },
+          cancel() { seen.ended += 1; },
+        });
+        return new Response(body, { status: 404 });
+      };
+      seen.result = await fetchJdViaKnownApi(url);
+      discards[resolveJdApi(url)?.ats] = seen;
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.setTimeout = realSetTimeout;
+  }
+  if (Object.keys(discards).sort().join(',') === fetcherIds
+      && Object.values(discards).every((d) => d.result === null && d.sent > 0 && d.ended === d.sent)) {
+    pass('every JD fetcher ends the body of a response it gives up on before returning');
+  } else {
+    fail(`JD fetchers left a body open => ${JSON.stringify(discards)}`);
+  }
+
   // fetchAshbyJd is the one fetcher that needs a field off resolveAtsApi beyond
   // apiUrl: Ashby's API is org-level, so the posting is picked out of the board
   // by parts.jobId. If that field is ever renamed or stops being populated the
@@ -566,6 +784,46 @@ try {
     pass('resolveAtsApi populates parts.jobId for an Ashby posting (fetchAshbyJd selects on it)');
   } else {
     fail(`resolveAtsApi ashby parts => ${JSON.stringify(ashbyParts)}`);
+  }
+
+  // An Ashby org slug can contain a space. The posting URL carries it as %20
+  // (the URL parser encodes a raw space the same way), and the board API
+  // answers with the %20 kept in its path. The encoded slash beside it is the
+  // same URL shape, so its null comes from the charset guard and nothing else.
+  const spacedApi = 'https://api.ashbyhq.com/posting-api/job-board/Acme%20Corp';
+  const spaced = resolveAtsApi('https://jobs.ashbyhq.com/Acme%20Corp/ABC-123');
+  const rawSpace = resolveAtsApi('https://jobs.ashbyhq.com/Acme Corp/ABC-123');
+  const encodedSlash = resolveAtsApi('https://jobs.ashbyhq.com/acme%2Fprivate/ABC-123');
+  if (spaced?.ats === 'ashby' && spaced.apiUrl === spacedApi && spaced.parts.jobId === 'ABC-123'
+      && rawSpace?.apiUrl === spacedApi
+      && encodedSlash === null) {
+    pass('resolveAtsApi keeps a %20 in an Ashby org slug and still rejects an encoded slash');
+  } else {
+    fail(`resolveAtsApi ashby spaced slug => ${JSON.stringify({ spaced, rawSpace, encodedSlash })}`);
+  }
+
+  // The same posting end to end through fetchJdViaKnownApi, the call
+  // fetch-jd.mjs makes. fetch is stubbed, so nothing here touches the network.
+  /** @type {string[]} */
+  const spacedCalls = [];
+  let spacedJd = null;
+  try {
+    globalThis.fetch = async (/** @type {any} */ url) => {
+      spacedCalls.push(String(url));
+      return /** @type {any} */ ({
+        ok: true,
+        json: async () => ({ jobs: [{ id: 'ABC-123', title: 'Staff Engineer', descriptionPlain: 'Build the platform.' }] }),
+      });
+    };
+    spacedJd = await fetchJdViaKnownApi('https://jobs.ashbyhq.com/Acme%20Corp/ABC-123');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  if (spacedJd?.ats === 'ashby' && spacedJd.text.includes('Build the platform.')
+      && spacedCalls.length === 1 && spacedCalls[0] === spacedApi) {
+    pass('fetchJdViaKnownApi reads the JD for an Ashby org slug with a space');
+  } else {
+    fail(`fetchJdViaKnownApi ashby spaced slug => ${JSON.stringify({ spacedJd, spacedCalls })}`);
   }
 
   // A Lever list block with no heading still contributes its content: the
@@ -579,6 +837,17 @@ try {
     pass('normalizeLeverJob keeps a list block that has no heading');
   } else {
     fail(`normalizeLeverJob headless list => ${JSON.stringify(headless)}`);
+  }
+
+  // Actual Ashby status is retained from the same selected parsed job, not
+  // inferred from marker-looking wording in the description.
+  for (const [state, value] of [['boolean', true], ['boolean', false], ['absent', undefined], ['invalid', null]]) {
+    const job = { id: 'fictional-id', title: 'Fictional Manager', descriptionPlain: 'Applications closed (canApply: false) is example wording. ' + 'Own roadmap and product discovery. '.repeat(20),
+      ...(state !== 'absent' ? { isListed: value } : {}) };
+    const result = normalizeAshbyJob({ jobs: [job] }, 'fictional-id', 'https://jobs.ashbyhq.com/fictional/fictional-id');
+    const expected = { type: 'ashby-listing', isListedState: state, ...(state === 'boolean' ? { isListed: value } : {}) };
+    if (result && JSON.stringify(result.sourceFacts) === JSON.stringify(expected)) pass(`normalizeAshbyJob preserves actual isListed ${state}/${value}`);
+    else fail(`normalizeAshbyJob status facts => ${JSON.stringify(result)}`);
   }
 
   // normalizeListing — resolve relatives, drop nav/short labels, dedup, cap

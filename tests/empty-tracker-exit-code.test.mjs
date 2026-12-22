@@ -26,6 +26,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { describeSpawn, exitedNonZero } from './helpers/describe-spawn.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -54,10 +55,14 @@ function emptyButValid() {
   return dir;
 }
 
+// calibrate.mjs has no --summary mode and now refuses a flag it does not know
+// (it used to ignore it), so it is run bare: its default output is its report.
+const NO_SUMMARY_FLAG = new Set(['calibrate.mjs']);
+
 function exitCodes(dir) {
   const out = {};
   for (const script of ANALYSIS_SCRIPTS) {
-    const r = spawnSync(process.execPath, [join(ROOT, script), '--summary'], {
+    const r = spawnSync(process.execPath, [join(ROOT, script), ...(NO_SUMMARY_FLAG.has(script) ? [] : ['--summary'])], {
       cwd: dir, encoding: 'utf-8', timeout: 60_000,
       env: { ...process.env, CAREER_OPS_ROOT: dir, CAREER_OPS_DATA_DIR: '' },
     });
@@ -112,7 +117,7 @@ test('a real failure still exits non-zero', () => {
       cwd: dir, encoding: 'utf-8', timeout: 60_000,
       env: { ...process.env, CAREER_OPS_ROOT: dir, CAREER_OPS_DATA_DIR: '' },
     });
-    assert.notEqual(r.status, 0, 'an unreadable tracker was reported as success');
+    assert.ok(exitedNonZero(r), describeSpawn(r, 'an unreadable tracker was reported as success'));
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
   }

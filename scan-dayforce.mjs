@@ -55,6 +55,9 @@
  * every tenant this session — if a tenant's detail fetches all 404, set
  * `jobBoardId` explicitly in portals.yml for that entry.
  *
+ * An entry may carry its own `title_filter:` block, which replaces the global
+ * one for that board as it does for a tracked_companies entry in scan.mjs.
+ *
  * Usage:
  *   node scan-dayforce.mjs
  *   node scan-dayforce.mjs --dry-run
@@ -62,18 +65,24 @@
  *   node scan-dayforce.mjs --tenant gnghcm   # scan a single configured tenant
  */
 
-import { chromium } from 'playwright';
+import { chromium } from './lib/hardened-chromium.mjs';
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import * as yaml from 'js-yaml';
+import { loadYaml } from './lib/yaml-document.mjs';
 import {
   appendToPipeline,
   appendToScanHistory,
+  appendUnrecordedToScanHistory,
+  BROWSER_PROCESS_ENV,
+  DATA_ROOT as SCAN_DATA_ROOT,
   loadSeenUrls,
-  normalizeUrlForDedup,
+  scanHistoryPolicy,
+  seenJobKey,
   buildTitleFilter,
   buildLocationFilter,
-  buildContentFilter,
+  buildContentFilterOrExit,
+  buildTitleGate,
+  entryTitleFilterConfig,
   buildCountryEligibilityFilter,
   buildVisaFilter,
   loadCandidateCountry,
@@ -88,6 +97,10 @@ import { isMainModule } from './lib/is-main-module.mjs';
 import { htmlToText } from './providers/_html-to-text.mjs';
 import { decodeEntities } from './providers/_html-entities.mjs';
 import { BOT_CHALLENGE_PATTERNS } from './liveness-core.mjs';
+import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
+import { browserLaunchOptions } from './lib/browser-launch.mjs';
+import { printScanSummaryHeader } from './lib/scan-summary-marker.mjs';
+import { exitIfEveryTargetFailed } from './lib/scan-exit.mjs';
 
 // ── Constants ────────────────────────────────────────────────────────
 
@@ -202,7 +215,7 @@ export function validateJobPostingId(v) {
  * abort the whole scan — the caller logs and skips it.
  *
  * @param {any} entry
- * @returns {{ name: string, tenant: string, board: string, culture: string, jobBoardId: string } | null}
+ * @returns {{ name: string, tenant: string, board: string, culture: string, jobBoardId: string, title_filter?: object } | null}
  */
 export function normalizeBoardEntry(entry) {
   if (!entry || typeof entry !== 'object') return null;
@@ -220,7 +233,9 @@ export function normalizeBoardEntry(entry) {
   if (!validateCulture(culture)) return null;
   if (!validateJobBoardId(jobBoardId)) return null;
 
-  return { name, tenant, board, culture, jobBoardId };
+  // #7244. An entry's own title_filter replaces the global one for that board.
+  const hasOwnTitleFilter = entry.title_filter && typeof entry.title_filter === 'object' && !Array.isArray(entry.title_filter);
+  return { name, tenant, board, culture, jobBoardId, ...(hasOwnTitleFilter ? { title_filter: entry.title_filter } : {}) };
 }
 
 /**
@@ -342,14 +357,30 @@ export function buildJobDescriptionText(content) {
  * @param {string[]} [argv]
  */
 export function parseArgs(argv = process.argv.slice(2)) {
-  const tenantIdx = argv.indexOf('--tenant');
-  if (tenantIdx !== -1 && (argv[tenantIdx + 1] === undefined || argv[tenantIdx + 1].startsWith('--'))) {
-    throw new Error('--tenant requires a value, e.g. --tenant gnghcm');
+  // Every --tenant is read, left to right, in both `--tenant gnghcm` and
+  // `--tenant=gnghcm` forms. flagValue() returns only the first one, so a later
+  // bare `--tenant`, `--tenant=` or `--tenant --debug` was never looked at and
+  // `--tenant a --tenant` scanned tenant a with no word that the second was bad.
+  // The operand of a spaced --tenant is consumed even when it starts with a dash,
+  // so it is reported as a bad value rather than read as the next flag.
+  const tenants = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg !== '--tenant' && !String(arg).startsWith('--tenant=')) continue;
+    const value = arg === '--tenant' ? argv[++i] : arg.slice('--tenant='.length);
+    if (value === undefined || value === '' || value.startsWith('--')) {
+      throw new Error('--tenant requires a value, e.g. --tenant gnghcm');
+    }
+    tenants.push(value);
   }
+  if (new Set(tenants).size > 1) {
+    throw new Error(`--tenant given more than once with different values (${tenants.join(', ')}); pass one`);
+  }
+  const tenant = tenants[0];
   return {
     dryRun: argv.includes('--dry-run'),
     debug: argv.includes('--debug'),
-    singleTenant: tenantIdx !== -1 ? argv[tenantIdx + 1] : null,
+    singleTenant: tenant ?? null,
   };
 }
 
@@ -366,7 +397,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
 export function loadConfig(portalsPath = PORTALS_PATH, singleTenant = null) {
   let config = {};
   if (existsSync(portalsPath)) {
-    config = yaml.load(readFileSync(portalsPath, 'utf-8')) || {};
+    config = loadYaml(readFileSync(portalsPath, 'utf-8')) || {};
   }
 
   const rawBoards = Array.isArray(config.dayforce_boards) ? config.dayforce_boards : [];
@@ -376,10 +407,15 @@ export function loadConfig(portalsPath = PORTALS_PATH, singleTenant = null) {
   const validBoards = normalizedBoards.filter(Boolean)
     .filter(board => !blacklist.has(normalizeCompany(board.name)));
   const boards = validBoards.filter(b => !singleTenant || b.tenant === singleTenant);
+  const titleFilter = buildTitleFilter(config.title_filter);
+  const contentFilter = buildContentFilterOrExit(config.content_filter);
   const filters = {
-    titleFilter: buildTitleFilter(config.title_filter),
+    titleFilter,
+    // #6020. Same title decision as scan.mjs, so rescue_title_misses means
+    // the same thing here.
+    titleGate: buildTitleGate(config.title_filter, contentFilter, titleFilter),
     locationFilter: buildLocationFilter(config.location_filter),
-    contentFilter: buildContentFilter(config.content_filter),
+    contentFilter,
     countryEligibilityFilter: buildCountryEligibilityFilter(
       config.country_eligibility_filter,
       loadCandidateCountry(),
@@ -388,7 +424,27 @@ export function loadConfig(portalsPath = PORTALS_PATH, singleTenant = null) {
     matchedTitleKeywords: (title) => matchedTitleKeywords(title, config.title_filter),
   };
 
-  return { boards, invalidCount, filters };
+  // #7244. A board carrying its own title_filter gets its own title decision,
+  // built the way scan.mjs builds it for a tracked company.
+  const boardFilters = new WeakMap();
+  const filtersForBoard = (board) => {
+    if (!board?.title_filter) return filters;
+    const cached = boardFilters.get(board.title_filter);
+    if (cached) return cached;
+    const raw = entryTitleFilterConfig(board.title_filter, config.title_filter);
+    const entryTitleFilter = buildTitleFilter(raw);
+    const compiled = {
+      ...filters,
+      titleFilter: entryTitleFilter,
+      titleGate: buildTitleGate(raw, contentFilter, entryTitleFilter),
+      matchedTitleKeywords: (title) => matchedTitleKeywords(title, raw),
+    };
+    boardFilters.set(board.title_filter, compiled);
+    return compiled;
+  };
+
+  // The recheck window scan.mjs applies to the same seen set.
+  return { boards, invalidCount, filters, filtersForBoard, historyPolicy: scanHistoryPolicy(config) };
 }
 
 // ── Fetch helpers (all run through page.request — same context, same cookies) ──
@@ -457,7 +513,7 @@ async function fetchDetail(page, boardCfg, jobPostingId) {
 /**
  * @param {import('playwright').Page} page
  * @param {{ name: string, tenant: string, board: string, culture: string, jobBoardId: string }} boardCfg
- * @param {{ titleFilter: Function, locationFilter: Function, contentFilter: Function, countryEligibilityFilter: Function, visaFilter: Function, matchedTitleKeywords: Function }} [filters]
+ * @param {{ titleFilter: Function, titleGate?: Function, locationFilter: Function, contentFilter: Function, countryEligibilityFilter: Function, visaFilter: Function, matchedTitleKeywords: Function }} [filters]
  * @param {{ debug?: boolean }} [options]
  */
 export async function scanBoard(page, boardCfg, filters = {}, { debug = false } = {}) {
@@ -470,6 +526,10 @@ export async function scanBoard(page, boardCfg, filters = {}, { debug = false } 
     matchedTitleKeywords: () => [],
     ...filters,
   };
+  // Without a titleGate (callers that predate #6020), the title decision is
+  // titleFilter alone: no posting is rescued.
+  const titleGate = filters.titleGate
+    ?? ((t) => (filters.titleFilter(t) ? 'match' : 'reject'));
   const found = [];
   const boardUrl = buildBoardUrl(boardCfg.culture, boardCfg.tenant, boardCfg.board);
 
@@ -535,11 +595,17 @@ export async function scanBoard(page, boardCfg, filters = {}, { debug = false } 
     const url = buildJobUrl(boardCfg.culture, boardCfg.tenant, boardCfg.board, jobPostingId);
 
     const skipped = { title, url, location: listLocation };
-    if (!filters.titleFilter(title)) { titleSkipped.push(skipped); continue; }
-    if (!filters.locationFilter(listLocation, url, title)) { locationSkipped.push(skipped); continue; }
-    if (!filters.contentFilter(listDescription, filters.matchedTitleKeywords(title))) { contentSkipped.push(skipped); continue; }
+    // #6020. A rescued title miss passes only on its list description, and a
+    // failure there is booked as a title skip, as scan.mjs books it. A filter
+    // in between that drops it first books it as its own.
+    const verdict = titleGate(title);
+    if (verdict === 'reject') { titleSkipped.push(skipped); continue; }
+    if (!filters.locationFilter(listLocation, url, title, { description: listDescription })) { locationSkipped.push(skipped); continue; }
+    if (verdict === 'rescue') {
+      if (!filters.contentFilter(listDescription, [], { titleMissed: true })) { titleSkipped.push(skipped); continue; }
+    } else if (!filters.contentFilter(listDescription, filters.matchedTitleKeywords(title))) { contentSkipped.push(skipped); continue; }
     if (!filters.countryEligibilityFilter(listDescription)) { countryEligibilitySkipped.push(skipped); continue; }
-    if (!filters.visaFilter(listDescription)) { visaSkipped.push(skipped); continue; }
+    if (!filters.visaFilter(listDescription, listLocation)) { visaSkipped.push(skipped); continue; }
 
     shortlisted.push({ jobPostingId, title, listLocation, listDescription, url });
   }
@@ -551,12 +617,18 @@ export async function scanBoard(page, boardCfg, filters = {}, { debug = false } 
 
     const description = buildJobDescriptionText(detail.jobPostingContent) || item.listDescription;
     const location = joinLocations(detail.postingLocations) || item.listLocation;
+    const title = decodeEntities(String(detail.jobTitle || item.title));
+    const detailPolicy = filters.locationFilter.workplacePolicyOnly;
+    if (typeof detailPolicy === 'function' && !detailPolicy(location, item.url, title, { description })) {
+      locationSkipped.push({ title, url: item.url, location });
+      continue;
+    }
     const postedAt = detail.postingStartTimestampUTC ? Date.parse(detail.postingStartTimestampUTC) : undefined;
 
     found.push({
       url: item.url,
       company: boardCfg.name,
-      title: decodeEntities(String(detail.jobTitle || item.title)),
+      title,
       location,
       source: 'dayforce',
       description,
@@ -591,7 +663,10 @@ export async function scanBoard(page, boardCfg, filters = {}, { debug = false } 
  */
 export async function scanBoardWithRetry(boardCfg, filters, {
   debug = false,
-  launch = () => chromium.launch({ headless: true }),
+  launch = () => chromium.launch(browserLaunchOptions(
+    { headless: true },
+    { projectRoot: SCAN_DATA_ROOT, processEnv: BROWSER_PROCESS_ENV },
+  )),
   retryDelayMs = RETRY_DELAY_MS,
 } = {}) {
   let lastError = null;
@@ -620,12 +695,51 @@ export async function scanBoardWithRetry(boardCfg, filters, {
   return { result: null, error: lastError };
 }
 
+/**
+ * Fold one board's result into the run's lists. Only an admitted offer enters
+ * `seen`: a board's own filters may reject a posting that another board's
+ * filters accept, so a skip never blocks a later board's offer for that URL.
+ * A posting skipped by one board and admitted by another, in either order, is
+ * not also recorded as skipped.
+ * @param {any} result
+ * @param {string} company
+ * @param {{ seen: Set<string>, titleSkipped: any[], locationSkipped: any[], contentSkipped: any[], countryEligibilitySkipped: any[], visaSkipped: any[], dupeSkipped: any[], newOffers: any[] }} acc
+ */
+export function foldBoardResult(result, company, acc) {
+  const pairs = [
+    [result.titleSkipped, acc.titleSkipped],
+    [result.locationSkipped, acc.locationSkipped],
+    [result.contentSkipped, acc.contentSkipped],
+    [result.countryEligibilitySkipped, acc.countryEligibilitySkipped],
+    [result.visaSkipped, acc.visaSkipped],
+  ];
+  // A posting an earlier board admitted in this run is not also recorded as
+  // skipped when a later board's own filters reject it.
+  // A duplicate offer passed a board's filters too, so it counts as admitted.
+  const admitted = new Set([...acc.newOffers, ...acc.dupeSkipped].map((offer) => seenJobKey(offer.url)));
+  for (const [skips, into] of pairs) {
+    for (const skip of skips) {
+      if (admitted.has(seenJobKey(skip.url))) continue;
+      into.push({ ...skip, source: 'dayforce', company });
+    }
+  }
+  for (const offer of result.found) {
+    const key = seenJobKey(offer.url);
+    const duplicate = acc.seen.has(key);
+    if (duplicate) acc.dupeSkipped.push(offer);
+    else { acc.seen.add(key); acc.newOffers.push(offer); }
+    for (const into of [acc.titleSkipped, acc.locationSkipped, acc.contentSkipped, acc.countryEligibilitySkipped, acc.visaSkipped]) {
+      for (let i = into.length - 1; i >= 0; i--) if (seenJobKey(into[i].url) === key) into.splice(i, 1);
+    }
+  }
+}
+
 // ── Main ─────────────────────────────────────────────────────────────
 
 async function main() {
   const { dryRun, debug, singleTenant } = parseArgs();
   mkdirSync(join(DATA_ROOT, 'data'), { recursive: true });
-  const { boards, invalidCount, filters } = loadConfig(PORTALS_PATH, singleTenant);
+  const { boards, invalidCount, filtersForBoard, historyPolicy } = loadConfig(PORTALS_PATH, singleTenant);
 
   if (invalidCount > 0) {
     console.log(`  Skipping ${invalidCount} malformed dayforce_boards entr${invalidCount === 1 ? 'y' : 'ies'} (bad tenant/board/culture/jobBoardId)`);
@@ -636,10 +750,11 @@ async function main() {
     return;
   }
 
-  const { seen } = loadSeenUrls();
+  const { seen } = loadSeenUrls(historyPolicy);
   const date = localToday();
 
   let totalFound = 0;
+  let boardsRead = 0;
   const newOffers = [];
   const titleSkipped = [];
   const locationSkipped = [];
@@ -652,7 +767,7 @@ async function main() {
   for (const boardCfg of boards) {
     process.stdout.write(`  Scanning ${boardCfg.tenant}/${boardCfg.board}... `);
 
-    const { result, error } = await scanBoardWithRetry(boardCfg, filters, { debug });
+    const { result, error } = await scanBoardWithRetry(boardCfg, filtersForBoard(boardCfg), { debug });
 
     if (!result) {
       errors.push({ tenant: boardCfg.tenant, error: error?.message ?? String(error) });
@@ -660,37 +775,28 @@ async function main() {
       continue;
     }
 
+    boardsRead++;
+
     totalFound += result.totalFound;
     process.stdout.write(`${result.totalFound} found, ${result.found.length} passed filters\n`);
 
-    for (const skip of result.titleSkipped) { seen.add(normalizeUrlForDedup(skip.url)); titleSkipped.push({ ...skip, source: 'dayforce', company: boardCfg.name }); }
-    for (const skip of result.locationSkipped) { seen.add(normalizeUrlForDedup(skip.url)); locationSkipped.push({ ...skip, source: 'dayforce', company: boardCfg.name }); }
-    for (const skip of result.contentSkipped) { seen.add(normalizeUrlForDedup(skip.url)); contentSkipped.push({ ...skip, source: 'dayforce', company: boardCfg.name }); }
-    for (const skip of result.countryEligibilitySkipped) { seen.add(normalizeUrlForDedup(skip.url)); countryEligibilitySkipped.push({ ...skip, source: 'dayforce', company: boardCfg.name }); }
-    for (const skip of result.visaSkipped) { seen.add(normalizeUrlForDedup(skip.url)); visaSkipped.push({ ...skip, source: 'dayforce', company: boardCfg.name }); }
-
-    for (const offer of result.found) {
-      const key = normalizeUrlForDedup(offer.url);
-      if (seen.has(key)) { dupeSkipped.push(offer); continue; }
-      seen.add(key);
-      newOffers.push(offer);
-    }
+    foldBoardResult(result, boardCfg.name, { seen, titleSkipped, locationSkipped, contentSkipped, countryEligibilitySkipped, visaSkipped, dupeSkipped, newOffers });
   }
 
   if (!dryRun) {
     if (newOffers.length > 0) await appendToPipeline(newOffers);
     if (newOffers.length > 0) await appendToScanHistory(newOffers, date, 'added');
-    if (titleSkipped.length > 0) await appendToScanHistory(titleSkipped, date, 'skipped_title');
-    if (locationSkipped.length > 0) await appendToScanHistory(locationSkipped, date, 'skipped_location');
-    if (contentSkipped.length > 0) await appendToScanHistory(contentSkipped, date, 'skipped_content');
-    if (countryEligibilitySkipped.length > 0) await appendToScanHistory(countryEligibilitySkipped, date, 'skipped_country_eligibility');
-    if (visaSkipped.length > 0) await appendToScanHistory(visaSkipped, date, 'skipped_visa');
-    if (dupeSkipped.length > 0) await appendToScanHistory(dupeSkipped, date, 'skipped_dup');
+    // Every run hands the same skipped postings back, so each is recorded
+    // once per status, not once per run (#2695, as scan.mjs records its own).
+    await appendUnrecordedToScanHistory(titleSkipped, date, 'skipped_title');
+    await appendUnrecordedToScanHistory(locationSkipped, date, 'skipped_location');
+    await appendUnrecordedToScanHistory(contentSkipped, date, 'skipped_content');
+    await appendUnrecordedToScanHistory(countryEligibilitySkipped, date, 'skipped_country_eligibility');
+    await appendUnrecordedToScanHistory(visaSkipped, date, 'skipped_visa');
+    await appendUnrecordedToScanHistory(dupeSkipped, date, 'skipped_dup');
   }
 
-  console.log(`\n${'━'.repeat(45)}`);
-  console.log(`Dayforce Scan — ${date}`);
-  console.log(`${'━'.repeat(45)}`);
+  printScanSummaryHeader('Dayforce Scan', date);
   console.log(`Boards scanned:     ${boards.length}`);
   console.log(`Total found:        ${totalFound}`);
   console.log(`Filtered by title:  ${titleSkipped.length}`);
@@ -719,15 +825,45 @@ async function main() {
   }
 
   console.log('\n→ Run /career-ops pipeline to evaluate new offers.');
+
+  // A run that read no board at all is an outage: exit 2 like scan.mjs (#5720).
+  exitIfEveryTargetFailed({ attempted: boards.length, read: boardsRead, unit: 'Dayforce board', thing: 'board' });
 }
 
 // Guarded like every sibling scanner (scan-hn.mjs, scan-interamt.mjs,
 // scan-ats-full.mjs) — merely importing this module must not drive a live
 // browser scan and mutate the user's pipeline/scan history as a side effect
 // of the import (#3510).
+const KNOWN_FLAGS = ['--dry-run', '--debug', '--tenant', '--help', '-h'];
+const USAGE = `Usage:
+  node scan-dayforce.mjs [--tenant NAME] [--dry-run] [--debug]
+
+Scans Dayforce (Ceridian) Recruiting career sites listed under
+dayforce_boards in portals.yml. jobs.dayforcehcm.com is Cloudflare and
+NextAuth CSRF gated with no bare-HTTP-reachable API, so this drives a real
+browser via Playwright.
+
+  --tenant NAME   only this tenant, instead of every enabled board
+  --dry-run       scan and report, write nothing to the pipeline or history
+  --debug         keep the browser visible and log each navigation
+  --help, -h      show this message
+
+Exit status: 0 when the scan ran, 1 on a configuration or fatal error, 2 when every board failed.
+`;
+
 if (isMainModule(import.meta.url)) {
+  // --tenant takes a value, so it is a valueFlag: validateFlags rejects any
+  // `--flag=value` form of a flag that is not declared one, which would stop
+  // `--tenant=gnghcm` here before parseArgs() could read it. parseArgs() reads
+  // both forms through flagValue(). requireOperand reports a value-less
+  // `--tenant` here with the shared "--tenant requires a value" line (exit 1);
+  // parseArgs() still rejects an empty or dash-led value and a repeated flag
+  // with different values, with its own message.
+  validateFlags(process.argv.slice(2), KNOWN_FLAGS, USAGE, { valueFlags: ['--tenant'], requireOperand: true });
   main().catch(err => {
     console.error('Fatal:', err.message);
-    process.exit(1);
+    // process.exitCode, not process.exit(): on Windows Node 24 aborts when
+    // process.exit() runs right after a request (nodejs/node#56645, #3788).
+    process.exitCode = 1;
   });
 }

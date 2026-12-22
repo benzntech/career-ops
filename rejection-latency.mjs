@@ -48,17 +48,18 @@
 import { readFileSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import * as yaml from 'js-yaml';
+import { loadYaml } from './lib/yaml-document.mjs';
 
-import { parseActiveInterviews } from './process-quality.mjs';
+import { parseActiveInterviews, findColumn } from './process-quality.mjs';
 import { resolveColumns, parseTrackerRow, normalizeTextKey } from './tracker-parse.mjs';
 import { isPlaceholderCompany } from './lib/placeholder-cell.mjs';
+import { companiesMatchIgnoringCorporateForm } from './tracker-utils.mjs';
 import { roleFuzzyMatch } from './role-matcher.mjs';
 import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
 import { localToday } from './lib/local-today.mjs';
 import { parseDate } from './lib/parse-date.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
-import { getCareerOpsRoot, resolveTrackerPath } from './path-resolver.mjs';
+import { getCareerOpsRoot, getProfilePath, resolveTrackerPath } from './path-resolver.mjs';
 
 const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
 const DATA_ROOT = getCareerOpsRoot();
@@ -66,7 +67,7 @@ const DEFAULT_ACTIVE_INTERVIEWS_PATH = existsSync(join(DATA_ROOT, 'data/active-i
   ? join(DATA_ROOT, 'data/active-interviews.md')
   : join(DATA_ROOT, 'active-interviews.md');
 export const DEFAULT_TRACKER_PATH = resolveTrackerPath(DATA_ROOT);
-const PROFILE_FILE = process.env.CAREER_OPS_PROFILE || join(DATA_ROOT, 'config/profile.yml');
+const PROFILE_FILE = getProfilePath();
 
 export const DEFAULT_COURTESY_DAYS = 30;
 
@@ -208,18 +209,11 @@ export function groupIdentity(company, via) {
   return { key: `?via:${companyKey(channel)}`, label };
 }
 
-// Case-insensitive column lookup for candidate-edited markdown headers
-// ("Notes" vs "notes" vs " Notes ") — same convention as process-quality.mjs.
-function findColumn(row, name) {
-  const key = Object.keys(row || {}).find(k => k.trim().toLowerCase() === name);
-  return key ? String(row[key] ?? '') : '';
-}
-
 // --- Profile / jurisdiction resolution ---
 export function loadProfile(profilePath = PROFILE_FILE) {
   if (!profilePath || !existsSync(profilePath)) return {};
   try {
-    return yaml.load(readFileSync(profilePath, 'utf-8')) || {};
+    return loadYaml(readFileSync(profilePath, 'utf-8')) || {};
   } catch {
     return {};
   }
@@ -373,7 +367,10 @@ export function computeRejectionLatency(interviewRows, trackerByCompany, opts = 
 
     const role = findColumn(row, 'role').trim();
 
-    const companyRows = tracker.get(cKey);
+    const companyRows = tracker.get(cKey)
+      ?? [...tracker.values()]
+        .filter(group => companiesMatchIgnoringCorporateForm(company, group[0].company))
+        .flat();
     if (!companyRows || companyRows.length === 0) {
       // No tracker row still in Interview state for this company at all →
       // either a response was recorded (Responded/Offer/Rejected — nothing
@@ -689,14 +686,34 @@ if (isMainModule(import.meta.url)) {
     runSelfTest();
   }
 
+  // A non-numeric --courtesy-days used to hit Number.parseInt's trailing-junk
+  // tolerance or NaN fallback, so `--courtesy-days abc` and `--courtesy-days -5`
+  // ran at the default 30, and `--courtesy-days 2.5` / `--courtesy-days 10x`
+  // silently became 2 and 10 — a threshold the caller never set, reported as
+  // fact at exit 0. Same class as interview-jd-terms' --top (#8260).
+  if (cliCourtesyDays !== null && (!/^\d+$/.test(cliCourtesyDays) || !Number.isSafeInteger(Number(cliCourtesyDays)) || Number(cliCourtesyDays) < 1)) {
+    console.error(`--courtesy-days must be a positive integer no larger than ${Number.MAX_SAFE_INTEGER}, got "${cliCourtesyDays}".`);
+    process.exit(2);
+  }
   const profile = loadProfile();
-  const profileCourtesy = Number.parseInt(profile.rejection_latency?.courtesy_days, 10);
-  const cliCourtesy = Number.parseInt(cliCourtesyDays, 10);
+  const profileCourtesyRaw = profile.rejection_latency?.courtesy_days;
+  const profileCourtesy = Number.parseInt(profileCourtesyRaw, 10);
+  if (profileCourtesyRaw !== undefined && profileCourtesyRaw !== null
+      && (!/^\d+$/.test(String(profileCourtesyRaw).trim()) || Number(profileCourtesyRaw) < 1)) {
+    const cliWins = cliCourtesyDays !== null && Number.parseInt(cliCourtesyDays, 10) > 0;
+    console.error(`rejection-latency: config/profile.yml rejection_latency.courtesy_days must be a positive whole number; ${cliWins ? `ignored, --courtesy-days ${Number.parseInt(cliCourtesyDays, 10)} is used` : `using the default of ${DEFAULT_COURTESY_DAYS} days`}.`);
+  }
+  const cliCourtesy = cliCourtesyDays === null ? NaN : Number.parseInt(cliCourtesyDays, 10);
   const courtesyDays = Number.isFinite(cliCourtesy) && cliCourtesy > 0
     ? cliCourtesy
-    : (Number.isFinite(profileCourtesy) && profileCourtesy > 0 ? profileCourtesy : DEFAULT_COURTESY_DAYS);
+    : (Number.isFinite(profileCourtesy) && profileCourtesy > 0 && /^\d+$/.test(String(profileCourtesyRaw).trim()) ? profileCourtesy : DEFAULT_COURTESY_DAYS);
 
-  let today = new Date();
+  // The local day, the default computeRejectionLatency() documents. Passing
+  // `new Date()` bypassed it: that default applies only when no Date is
+  // given, and daysBetween() reads a Date's UTC day, so the CLI counted from
+  // the UTC day and flagged (or missed) a company a day early everywhere the
+  // two days differ.
+  let today = parseDate(localToday());
   if (cliToday) {
     const parsed = parseDate(cliToday);
     if (!parsed) {
@@ -704,6 +721,16 @@ if (isMainModule(import.meta.url)) {
       process.exit(2);
     }
     today = parsed;
+  }
+
+  // An explicit --file or --tracker names the data to report on, so a path
+  // that does not exist is an error. Only the default paths may be absent.
+  for (const flag of ['--file', '--tracker']) {
+    const path = argValue(flag);
+    if (path && !existsSync(path)) {
+      console.error(`rejection-latency: file not found: ${path}`);
+      process.exit(1);
+    }
   }
 
   const interviewRows = parseActiveInterviews(readNormalized(ACTIVE_INTERVIEWS_PATH));

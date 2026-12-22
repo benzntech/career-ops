@@ -5,6 +5,7 @@
 // integration test via the CAREER_OPS_TRACKER / CAREER_OPS_ADDITIONS env
 // overrides the script already supports for test isolation.
 import { pass, fail, NODE, ROOT, isolatedBatchStatePath } from './helpers.mjs';
+import { refused } from './helpers/refusal.mjs';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { execFileSync } from 'child_process';
@@ -58,7 +59,7 @@ function runMergeDetailed(additions, opts = {}) {
     let exitCode = 0;
     let killedBy = null;
     try {
-      output = execFileSync(NODE, [join(ROOT, 'merge-tracker.mjs')], {
+      output = execFileSync(NODE, [join(ROOT, 'merge-tracker.mjs'), '--allow-headerless'], {
         encoding: 'utf-8',
         timeout: 30000,
         // Capture stderr instead of letting execFileSync echo it: the
@@ -567,12 +568,120 @@ try {
   }, { rows: REQ_ROW });
   const unknownReqRows = dataRows(unknownReq.tracker);
   if (unknownReqRows.length === 1 && /3\.9\/5/.test(unknownReqRows[0]) && /JR-10423/.test(unknownReqRows[0])) {
-    pass('a missing req ID remains unknown and does not block an entry-number match');
+    pass('a req ID missing from the addition remains unknown and does not block an entry-number match');
   } else {
     fail(`missing req ID changed entry-number matching: ${unknownReqRows.join(' // ')}`);
   }
 } catch (e) {
   fail(`merge-tracker #4538 tests crashed: ${e.message}`);
+}
+
+// ── The entry-number tier runs the fuzzy tier's whole test ──────────────────
+// A number shared with an existing row at the same company was enough, with a
+// fuzzy title, to update that row, even where the fuzzy tier keeps the
+// addition apart: an addition whose req number the row cannot confirm, and a
+// `?` row reached through a different agency. Under any other number the same
+// addition was a new row; under the row's number it took over an Applied row's
+// report, score and date.
+console.log('\nmerge-tracker.mjs — entry-number match applies the fuzzy tier guards');
+try {
+  const NO_REQ_ROW =
+    '| 5 | 2026-01-01 | Acme | Administrative Assistant | 3.5/5 | Applied | ✅ | ' +
+    '[1](reports/001-acme-2026-01-01.md) | first posting, applied 2026-01-02 |\n';
+  const oneSidedReq = runMergeDetailed({
+    '002-acme.tsv': '5\t2026-01-15\tAcme\tAdministrative Assistant\tEvaluated\t3.9/5\t✅\t[2](reports/002-acme-2026-01-15.md)\treq JR-10424, second posting\n',
+  }, { rows: NO_REQ_ROW });
+  const reqRows = dataRows(oneSidedReq.tracker);
+  const kept = reqRows.find((row) => /001-acme-2026-01-01/.test(row)) || '';
+  const added = reqRows.find((row) => /002-acme-2026-01-15/.test(row)) || '';
+  if (reqRows.length === 2 && /Applied/.test(kept) && /3\.5\/5/.test(kept) && !/JR-10424/.test(kept)
+      && /JR-10424/.test(added) && /3\.9\/5/.test(added)) {
+    pass('an addition with a req number the row lacks does not take over the row by entry number');
+  } else {
+    fail(`one-sided req number merged by entry number: ${reqRows.join(' // ')}`);
+  }
+
+  const VIA_HEADER = '# Applications Tracker\n\n'
+    + '| # | Date | Company | Via | Role | Score | Status | PDF | Report | Notes |\n'
+    + '|---|------|---------|-----|------|-------|--------|-----|--------|-------|\n';
+  const VIA_ROW =
+    '| 5 | 2026-01-01 | ? | Robert Half | Program Manager | 4.4/5 | Applied | ✅ | ' +
+    '[1](reports/001-conf-2026-01-01.md) | fintech client, applied 2026-01-02 |\n';
+  const VIA_TSV_HEAD = 'num\tdate\tcompany\tvia\trole\tstatus\tscore\tpdf\treport\tnotes\n';
+  const otherAgency = runMergeDetailed({
+    '002-conf.tsv': VIA_TSV_HEAD + '5\t2026-01-15\t?\tHays\tProgram Manager\tEvaluated\t2.5/5\t❌\t[2](reports/002-conf-2026-01-15.md)\thealthcare client\n',
+  }, { header: VIA_HEADER, rows: VIA_ROW });
+  const viaRows = dataRows(otherAgency.tracker);
+  const robertHalf = viaRows.find((row) => /Robert Half/.test(row)) || '';
+  const hays = viaRows.find((row) => /Hays/.test(row)) || '';
+  if (viaRows.length === 2 && /Applied/.test(robertHalf) && /001-conf-2026-01-01/.test(robertHalf)
+      && /4\.4\/5/.test(robertHalf) && /002-conf-2026-01-15/.test(hays)) {
+    pass('a `?` row via another agency does not take over the row by entry number');
+  } else {
+    fail(`cross-agency addition merged by entry number: ${viaRows.join(' // ')}`);
+  }
+
+  const sameAgency = runMergeDetailed({
+    '002-conf.tsv': VIA_TSV_HEAD + '5\t2026-01-15\t?\tRobert Half\tProgram Manager\tEvaluated\t4.1/5\t✅\t[2](reports/002-conf-2026-01-15.md)\tre-scored\n',
+  }, { header: VIA_HEADER, rows: VIA_ROW });
+  const sameRows = dataRows(sameAgency.tracker);
+  if (sameRows.length === 1 && /Robert Half/.test(sameRows[0]) && /4\.1\/5/.test(sameRows[0])) {
+    pass('a re-evaluation through the same agency still matches by entry number');
+  } else {
+    fail(`same-agency re-evaluation did not merge by entry number: ${sameRows.join(' // ')}`);
+  }
+
+  // #3410: on a tracker with a Via column, two blank Vias are no evidence of one
+  // channel, so a `?` addition with no Via stays apart, as in the fuzzy tier.
+  const BLANK_VIA_ROW =
+    '| 5 | 2026-01-01 | ? |  | Program Manager | 4.0/5 | Evaluated | ✅ | ' +
+    '[1](reports/001-conf-2026-01-01.md) | fintech client |\n';
+  const blankVias = runMergeDetailed({
+    '002-conf.tsv': VIA_TSV_HEAD + '5\t2026-01-15\t?\t\tProgram Manager\tEvaluated\t3.0/5\t❌\t[2](reports/002-conf-2026-01-15.md)\thealthcare client\n',
+  }, { header: VIA_HEADER, rows: BLANK_VIA_ROW });
+  const blankRows = dataRows(blankVias.tracker);
+  if (blankRows.length === 2 && blankRows.some((row) => /001-conf-2026-01-01/.test(row) && /4\.0\/5/.test(row))) {
+    pass('two `?` rows with blank Vias do not match by entry number (#3410)');
+  } else {
+    fail(`blank-Via addition merged by entry number: ${blankRows.join(' // ')}`);
+  }
+
+  // A tracker without a Via column has nothing to compare, so a `?` re-evaluation
+  // still matches by entry number there.
+  const LEGACY_ROW =
+    '| 5 | 2026-01-01 | ? | Program Manager | 4.0/5 | Evaluated | ✅ | ' +
+    '[1](reports/001-conf-2026-01-01.md) | fintech client |\n';
+  const legacy = runMergeDetailed({
+    '002-conf.tsv': '5\t2026-01-15\t?\tProgram Manager\tEvaluated\t4.2/5\t✅\t[2](reports/002-conf-2026-01-15.md)\tre-scored\n',
+  }, { rows: LEGACY_ROW });
+  const legacyRows = dataRows(legacy.tracker);
+  if (legacyRows.length === 1 && /4\.2\/5/.test(legacyRows[0])) {
+    pass('a `?` re-evaluation on a tracker without a Via column still matches by entry number');
+  } else {
+    fail(`legacy-layout re-evaluation did not merge by entry number: ${legacyRows.join(' // ')}`);
+  }
+
+  // The number no longer picks the wrong row: a re-evaluation of the posting
+  // whose row records req JR-77 updates that row, not the unkeyed row that
+  // happens to carry the TSV's number.
+  const TWO_ROWS =
+    '| 5 | 2026-01-01 | Acme | Product Manager | 3.5/5 | Evaluated | ✅ | ' +
+    '[1](reports/001-acme-2026-01-01.md) | first posting |\n' +
+    '| 9 | 2026-01-05 | Acme | Product Manager | 3.8/5 | Evaluated | ✅ | ' +
+    '[3](reports/003-acme-2026-01-05.md) | req JR-77 |\n';
+  const rightRow = runMergeDetailed({
+    '004-acme.tsv': '5\t2026-01-15\tAcme\tProduct Manager\tEvaluated\t4.3/5\t✅\t[4](reports/004-acme-2026-01-15.md)\treq JR-77, re-scored\n',
+  }, { rows: TWO_ROWS });
+  const rightRows = dataRows(rightRow.tracker);
+  const row5 = rightRows.find((row) => /^\|\s*5\s*\|/.test(row)) || '';
+  const row9 = rightRows.find((row) => /^\|\s*9\s*\|/.test(row)) || '';
+  if (rightRows.length === 2 && /3\.5\/5/.test(row5) && /001-acme/.test(row5) && /4\.3\/5/.test(row9)) {
+    pass('a req re-evaluation updates the row with that req, not the row with its number');
+  } else {
+    fail(`req re-evaluation claimed the wrong row: ${rightRows.join(' // ')}`);
+  }
+} catch (e) {
+  fail(`merge-tracker entry-number guard tests crashed: ${e.message}`);
 }
 
 // ── #2394: a tracker with no separator row dropped everything, silently ─────
@@ -592,7 +701,7 @@ try {
   // merge cannot masquerade as the loud failure this asserts.
   if (broken.killedBy) {
     fail(`merge-tracker was killed by ${broken.killedBy} instead of exiting`);
-  } else if (broken.exitCode !== 0) {
+  } else if (refused({ status: broken.exitCode, signal: broken.killedBy, stderr: broken.output }, { stderr: 'separator row' })) {
     pass('merge fails loudly when the tracker table has no separator row');
   } else {
     fail(`merge reported success against a separator-less tracker (exit ${broken.exitCode})`);
@@ -771,9 +880,12 @@ try {
     mkdirSync(addsDir, { recursive: true });
     writeFileSync(tracker, TRACKER_HEADER + seed);
     writeFileSync(pdfIndex, '# report\tpdf\thtml\tformat\tdate\n1\toutput/1.pdf\toutput/1.html\ta4\t2026-01-01\n');
+    // A manifest row only counts while its PDF is on disk (#4777).
+    mkdirSync(join(work, 'output'), { recursive: true });
+    writeFileSync(join(work, 'output', '1.pdf'), '%PDF-1.4\n');
     
     // Normal run should trigger sync and flip the PDF flag
-    const result = execFileSync(NODE, [join(ROOT, 'merge-tracker.mjs')], {
+    const result = execFileSync(NODE, [join(ROOT, 'merge-tracker.mjs'), '--allow-headerless'], {
       encoding: 'utf-8',
       env: { ...process.env, CAREER_OPS_TRACKER: tracker, CAREER_OPS_ADDITIONS: addsDir, CAREER_OPS_PDF_INDEX: pdfIndex },
     });
@@ -798,11 +910,15 @@ try {
     mkdirSync(addsDir, { recursive: true });
     writeFileSync(tracker, TRACKER_HEADER + seed);
     writeFileSync(pdfIndex, '# report\tpdf\thtml\tformat\tdate\n1\toutput/1.pdf\toutput/1.html\ta4\t2026-01-01\n');
+    // The PDF is on disk, so without --dry-run this row would flip. That makes
+    // the unchanged ❌ below a statement about dry-run and not about a missing file.
+    mkdirSync(join(workDry, 'output'), { recursive: true });
+    writeFileSync(join(workDry, 'output', '1.pdf'), '%PDF-1.4\n');
     
     // Create a pending addition so the merge has something to "dry-run"
     writeFileSync(join(addsDir, '2-globex.tsv'), '2\t2026-01-02\tGlobex\tEng\tEvaluated\t4.0/5\t❌\t[2](reports/2.md)\t\n');
     
-    execFileSync(NODE, [join(ROOT, 'merge-tracker.mjs'), '--dry-run'], {
+    execFileSync(NODE, [join(ROOT, 'merge-tracker.mjs'), '--allow-headerless', '--dry-run'], {
       encoding: 'utf-8',
       env: { ...process.env, CAREER_OPS_TRACKER: tracker, CAREER_OPS_ADDITIONS: addsDir, CAREER_OPS_PDF_INDEX: pdfIndex },
     });
@@ -815,6 +931,108 @@ try {
     }
   } finally {
     rmSync(workDry, { recursive: true, force: true });
+  }
+
+  // A manifest row outlives its file: generate-pdf.mjs evicts a row only on
+  // re-generation, so deleting output/*.pdf leaves every row standing (#4777).
+  // Each of merge-tracker's three readers of the manifest must treat that row
+  // as absent, or the flag it was corrected from comes straight back. Every
+  // case runs twice on the same fixture, once with the PDF on disk and once
+  // without, so the ❌ cannot pass because the manifest went unread.
+  const pdfCellOf = (trackerText, rowPrefix) => {
+    const row = trackerText.split('\n').find((l) => l.startsWith(rowPrefix)) || '';
+    return { row: row.trim(), pdf: (row.split('|')[7] || '').trim() };
+  };
+  const runManifestMerge = ({ rows, manifest, additions = {}, pdfs = [], dryRun = false }) => {
+    const workGone = mkdtempSync(join(tmpdir(), 'cops-merge-pdf-gone-'));
+    try {
+      const tracker = join(workGone, 'applications.md');
+      const addsDir = join(workGone, 'adds');
+      const pdfIndex = join(workGone, 'pdf-index.tsv');
+      mkdirSync(addsDir, { recursive: true });
+      mkdirSync(join(workGone, 'output'), { recursive: true });
+      writeFileSync(tracker, TRACKER_HEADER + rows);
+      writeFileSync(pdfIndex, '# report\tpdf\thtml\tformat\tdate\n' + manifest);
+      for (const [name, line] of Object.entries(additions)) writeFileSync(join(addsDir, name), line);
+      for (const pdf of pdfs) writeFileSync(join(workGone, 'output', pdf), '%PDF-1.4\n');
+      execFileSync(NODE, [join(ROOT, 'merge-tracker.mjs'), '--allow-headerless', ...(dryRun ? ['--dry-run'] : [])], {
+        encoding: 'utf-8',
+        env: { ...process.env, CAREER_OPS_TRACKER: tracker, CAREER_OPS_ADDITIONS: addsDir, CAREER_OPS_PDF_INDEX: pdfIndex, CAREER_OPS_BATCH_STATE: isolatedBatchStatePath(addsDir) },
+      });
+      return {
+        tracker: readFileSync(tracker, 'utf-8'),
+        index: readFileSync(pdfIndex, 'utf-8'),
+      };
+    } finally {
+      rmSync(workGone, { recursive: true, force: true });
+    }
+  };
+
+  // Reader 1: the flag sync over existing rows.
+  const goneRow = {
+    rows: '| 7 | 2026-01-04 | Acme | Engineer | 4.2/5 | Evaluated | ❌ | [12](reports/012-acme-2026-01-04.md) | ok |\n',
+    manifest: '012\toutput/cv-acme.pdf\toutput/cv-acme.html\tletter\t2026-01-04\n',
+  };
+  const goneRowPresent = pdfCellOf(runManifestMerge({ ...goneRow, pdfs: ['cv-acme.pdf'] }).tracker, '| 7 ');
+  const goneRowAbsent = pdfCellOf(runManifestMerge(goneRow).tracker, '| 7 ');
+  if (goneRowPresent.pdf === '✅' && goneRowAbsent.pdf === '❌') {
+    pass('merge-tracker leaves a corrected ❌ alone when the manifest row\'s PDF is gone (#4777)');
+  } else {
+    fail(`merge-tracker flag sync ignored the PDF on disk: with file "${goneRowPresent.row}", without "${goneRowAbsent.row}"`);
+  }
+
+  // Reader 2: the new-row path, which sets the flag as an addition is merged.
+  const goneAddition = {
+    rows: '',
+    manifest: '041\toutput/cv-umbrella.pdf\toutput/cv-umbrella.html\tletter\t2026-01-07\n',
+    additions: { '001-umbrella.tsv': '1\t2026-01-07\tUmbrella\tEngineer\t4.1/5\tEvaluated\t❌\t[41](reports/041-umbrella-2026-01-07.md)\tok\n' },
+  };
+  const goneAdditionPresent = pdfCellOf(runManifestMerge({ ...goneAddition, pdfs: ['cv-umbrella.pdf'] }).tracker, '| 1 ');
+  const goneAdditionAbsent = pdfCellOf(runManifestMerge(goneAddition).tracker, '| 1 ');
+  if (goneAdditionPresent.pdf === '✅' && goneAdditionAbsent.pdf === '❌') {
+    pass('a newly merged row stays ❌ when its manifest row\'s PDF is gone (#4777)');
+  } else {
+    fail(`new-row merge ignored the PDF on disk: with file "${goneAdditionPresent.row}", without "${goneAdditionAbsent.row}"`);
+  }
+
+  const INDEX_HEADER = '# report\tpdf\thtml\tformat\tdate\n';
+  const goneReeval = {
+    rows: '| 3 | 2026-01-04 | Acme | Backend Engineer, Payments | 4.5/5 | Evaluated | ✅ | [1](reports/001-acme-2026-01-04.md) | first |\n',
+    manifest: '1\toutput/acme-1.pdf\t\t\t2026-01-04\n2\toutput/acme-2.pdf\t\t\t2026-02-01\n',
+    additions: { '002-acme.tsv': '2\t2026-02-01\tAcme\tBackend Engineer, Payments\tEvaluated\t3.9/5\t❌\t[2](reports/002-acme-2026-02-01.md)\tre-eval\n' },
+  };
+  const reportCell = (row) => (row.split('|')[8] || '').trim();
+  const priorOnly = runManifestMerge({ ...goneReeval, pdfs: ['acme-1.pdf'] });
+  const priorOnlyCell = pdfCellOf(priorOnly.tracker, '| 3 ');
+  const priorOnlyIndex = INDEX_HEADER + '2\toutput/acme-1.pdf\t\t\t2026-01-04\tcv\n';
+  if (/^\[2\]/.test(reportCell(priorOnlyCell.row)) && priorOnlyCell.pdf === '✅' && priorOnly.index === priorOnlyIndex) {
+    pass('a re-eval with only the prior PDF on disk links report 2, checks the cell, and keys that PDF under report 2');
+  } else {
+    fail(`prior-only re-eval did not re-key the live PDF: row "${priorOnlyCell.row}", index ${JSON.stringify(priorOnly.index)}`);
+  }
+
+  const neither = runManifestMerge({ ...goneReeval, pdfs: [] });
+  const neitherCell = pdfCellOf(neither.tracker, '| 3 ');
+  if (/^\[2\]/.test(reportCell(neitherCell.row)) && neitherCell.pdf === '❌' && neither.index === INDEX_HEADER + goneReeval.manifest) {
+    pass('a re-eval with neither PDF on disk sets a cross and leaves the index unchanged (#2594)');
+  } else {
+    fail(`neither-PDF re-eval inherited a stale check: row "${neitherCell.row}", index ${JSON.stringify(neither.index)}`);
+  }
+
+  const both = runManifestMerge({ ...goneReeval, pdfs: ['acme-1.pdf', 'acme-2.pdf'] });
+  const bothCell = pdfCellOf(both.tracker, '| 3 ');
+  if (/^\[2\]/.test(reportCell(bothCell.row)) && bothCell.pdf === '✅' && both.index === INDEX_HEADER + goneReeval.manifest) {
+    pass('a re-eval with the new report PDF on disk checks the cell from that report');
+  } else {
+    fail(`new-report PDF re-eval did not keep report 2's own file: row "${bothCell.row}", index ${JSON.stringify(both.index)}`);
+  }
+
+  const dry = runManifestMerge({ ...goneReeval, pdfs: ['acme-1.pdf'], dryRun: true });
+  const dryCell = pdfCellOf(dry.tracker, '| 3 ');
+  if (/^\[1\]/.test(reportCell(dryCell.row)) && dry.index === INDEX_HEADER + goneReeval.manifest) {
+    pass('a dry-run re-eval does not rewrite pdf-index.tsv');
+  } else {
+    fail(`dry-run re-eval wrote the PDF index: row "${dryCell.row}", index ${JSON.stringify(dry.index)}`);
   }
 } catch (e) {
   fail(`merge-tracker PDF-flag sync tests crashed: ${e.message}`);

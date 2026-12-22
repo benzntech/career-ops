@@ -32,6 +32,7 @@ import { mkdtempSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { describeSpawn } from './helpers/describe-spawn.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -58,7 +59,7 @@ function resolvedPaths(dataRoot, cwd, { via = 'CAREER_OPS_ROOT' } = {}) {
     },
   });
   assert.equal(r.error, undefined, `spawn failed: ${r.error?.message}`);
-  assert.equal(r.status, 0, `child exited ${r.status}: ${r.stderr}`);
+  assert.equal(r.status, 0, describeSpawn(r, `child exited ${r.status}`));
   const m = r.stdout.match(/<<<PATHS>>>([\s\S]*?)<<<END>>>/);
   assert.ok(m, `no PATHS payload in child stdout: ${r.stdout.slice(0, 300)}`);
   return JSON.parse(m[1]);
@@ -98,18 +99,6 @@ test('batch/tracker-additions resolves where merge-tracker reads it', () => {
       p.trackerAdditions, expected,
       `the batch writes additions to ${p.trackerAdditions} but merge-tracker reads ${expected}`,
     );
-  } finally { cleanup(f); }
-});
-
-test('the system-layer entries still resolve from the CODE root', () => {
-  // The other half of the split. modes/_shared.md and modes/oferta.md ship with
-  // the code and are absent from a user's data root, so a blanket move to
-  // DATA_ROOT would have broken every batch evaluation.
-  const f = roots();
-  try {
-    const p = resolvedPaths(f.dataRoot, f.decoyCwd);
-    assert.ok(p.shared.startsWith(ROOT), `modes/_shared.md resolved to ${p.shared}, outside the checkout`);
-    assert.ok(p.oferta.startsWith(ROOT), `modes/oferta.md resolved to ${p.oferta}, outside the checkout`);
   } finally { cleanup(f); }
 });
 

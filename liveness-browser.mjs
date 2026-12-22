@@ -5,8 +5,13 @@
  * Returns the same shape as classifyLiveness: { result, reason }.
  */
 
-import { classifyLiveness } from './liveness-core.mjs';
+import { classifyLiveness, jobIdToken, JOB_ID_PATTERN, reissuedPostingId } from './liveness-core.mjs';
 import { BROWSER_LIKE_USER_AGENT } from './user-agent.mjs';
+import { atsVendorOf } from './ats-vendor.mjs';
+import { isIP } from 'node:net';
+import { isSinkholeAddress, isBlockedAddress } from './providers/_ip-guard.mjs';
+import { isPrivateUseName } from './lib/egress-proxy.mjs';
+import { browserLaunchOptions, withWindowPosition } from './lib/browser-launch.mjs';
 
 const NAVIGATE_TIMEOUT_MS = 15_000;
 // Single-page-app ATS render the posting after domcontentloaded, so the page
@@ -21,12 +26,32 @@ const NAVIGATE_TIMEOUT_MS = 15_000;
 // changing is NOT: a spinner holds the text constant on live pages.
 const HYDRATION_POLL_MS = 250;
 const HYDRATION_MAX_POLLS = 16;
-const HYDRATING_CODES = new Set(['insufficient_content', 'no_apply_control']);
+export const HYDRATING_CODES = new Set(['insufficient_content', 'no_apply_control']);
 // Upper bound on the extra wait for same-origin child frames to populate, and
 // the poll interval inside it. Only spent when the page poll ends undecided
 // while such a frame is present.
 const FRAME_CONTENT_TIMEOUT_MS = 6_000;
 const FRAME_CONTENT_POLL_MS = 500;
+// A failed navigation is not over when page.goto rejects: Chromium commits its
+// error page (chrome-error://chromewebdata/) just after, 1-69 ms later over 36
+// failed loads (a host with no address, four kinds of TLS failure). Playwright
+// reports a goto that is still waiting when that commit lands as "interrupted
+// by another navigation" (microsoft/playwright#35944), and Chromium goes on
+// loading the URL that goto asked for, whose late commit then interrupts the
+// goto after it. On the one page that check-liveness and scan --verify share,
+// one such failure turned the checks after it into navigation_errors. So a
+// check whose navigation failed waits for that commit before it returns, up to
+// this long. A goto that timed out has nothing to wait for: no error page
+// commits, and the next goto cancels it.
+const FAILED_NAVIGATION_COMMIT_MS = 2_000;
+
+// The query parameters that carry a posting's own id, from the providers that
+// put it there: UltiPro's opportunityId, SchoolSpring's and Deutsche Bahn's
+// jobId, Tencent's postId, AppliTrack's AppliTrackJobId, Meituan's jobUnionId,
+// and gh_jid and ashby_jid on a careers page that embeds Greenhouse or Ashby.
+// Any other query value, such as a campaign or tracking number, is not the
+// posting's id.
+const POSTING_ID_PARAMS = new Set(['opportunityid', 'jobid', 'postid', 'applitrackjobid', 'jobunionid', 'gh_jid', 'ashby_jid']);
 
 // BambooHR's client bundle can throw during first paint — a failed
 // /globals/locale request followed by an uncaught TypeError reading
@@ -66,6 +91,31 @@ export function sameOrigin(frameUrl, pageUrl) {
   }
 }
 
+/**
+ * Does this frame's own address name the posting? A careers page that embeds
+ * its ATS puts the posting in a frame on the ATS's origin, and the frame's
+ * address carries the posting's id: Ashby's
+ * jobs.ashbyhq.com/{org}/{id}/application on a page reached by ?ashby_jid={id},
+ * Greenhouse's job-boards.greenhouse.io/embed/job_app?token={id} on a
+ * company's own /job-detail/{id}/. The Apply control is inside that frame, so
+ * a page read without it found none and called a live posting uncertain (two
+ * live postings of each shape, 2026-12-04). The id has to be a whole path segment or a whole query
+ * value, so a tracker frame that carries the page's address percent-encoded
+ * in one parameter (?url=https%3A%2F%2F...%2F6275633004) is still somebody
+ * else's widget, and so is any frame that does not name the posting at all.
+ */
+export function framesPosting(frameUrl, postingId) {
+  if (!postingId) return false;
+  try {
+    const u = new URL(frameUrl);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const parts = u.pathname.split('/').concat([...u.searchParams.values()]);
+    return parts.some((part) => part.toLowerCase() === postingId);
+  } catch {
+    return false;
+  }
+}
+
 // The default Playwright headless UA contains "HeadlessChrome", which Cloudflare
 // and similar WAFs flag — portals like pracuj.pl then serve a 403 challenge page
 // instead of the posting. Presenting a normal desktop Chrome UA clears the wall
@@ -95,12 +145,39 @@ export function jitteredDelayMs(baseMs) {
   return baseMs + Math.floor(Math.random() * baseMs);
 }
 
+// Per-host spacing for a browser batch. A WAF rate limit is per site, so a run
+// across many sites only needs to space out repeat visits to the SAME host
+// (exact hostname, `www.` ignored; careers.x.com and jobs.x.com count as two):
+// the gap since that host's last browser check ended counts toward its
+// jittered delay, and a host seen for the first time waits nothing. With a global gap, 641 URLs
+// over ~40 hosts cost 5-10 s each (~1.5 h); per host, only same-site runs wait.
+const hostKey = (url) => {
+  try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ''); } catch { return String(url); }
+};
+
+export function createHostSpacer(baseMs, { now = Date.now, delay = jitteredDelayMs } = {}) {
+  const lastVisit = new Map();
+  return {
+    /** Milliseconds to wait before a browser check of `url`. */
+    waitBefore(url) {
+      if (!baseMs || baseMs <= 0) return 0;
+      const last = lastVisit.get(hostKey(url));
+      if (last == null) return 0;
+      return Math.max(0, delay(baseMs) - (now() - last));
+    },
+    /** Record that `url`'s host was just visited by the browser. */
+    visited(url) {
+      lastVisit.set(hostKey(url), now());
+    },
+  };
+}
+
 // Defensive guards: URLs come from ATS feeds (mostly trusted) but a misconfigured
 // portals.yml entry or a hijacked feed shouldn't be able to point Playwright at
 // internal infrastructure. Only allow http(s) and reject loopback/private/link-local.
 //
-// The hostname coming out of `new URL(...)` needs normalization before the regex
-// pass, because the WHATWG URL parser surfaces several encodings that bypass a
+// The hostname coming out of `new URL(...)` needs normalization before the
+// check, because the WHATWG URL parser surfaces several encodings that bypass a
 // naive match against `parsed.hostname`:
 //   1. IPv6 hosts are serialized with brackets — `new URL('http://[::1]/').hostname`
 //      is `'[::1]'`, so a regex like `/^::1$/` never fires unless brackets are stripped.
@@ -109,22 +186,18 @@ export function jitteredDelayMs(baseMs) {
 //   3. IPv4-mapped IPv6 (`::ffff:127.0.0.1` or the hex form `::ffff:7f00:1`)
 //      routes to the embedded IPv4 in Chromium, so the embedded address must
 //      also be matched against the IPv4 block list.
-// `0.0.0.0` and the all-zeros IPv6 `::` both reach loopback on Linux and need
-// explicit entries; the original list omitted them.
-const PRIVATE_HOST_PATTERNS = [
-  /^localhost$/,
-  /^localhost\.localdomain$/,
-  /^0\.0\.0\.0$/,
-  /^127\./,
-  /^10\./,
-  /^192\.168\./,
-  /^172\.(1[6-9]|2\d|3[01])\./,
-  /^169\.254\./,
-  /^::1$/,
-  /^::$/,
-  /^fc[0-9a-f]{2}:/,
-  /^fe80:/,
-];
+// Every IP literal, and every address a name resolves to, is judged by
+// isBlockedAddress in providers/_ip-guard.mjs: the list the provider layer
+// uses, so the two cannot drift apart. This file used to keep its own regex
+// list, which missed 100.64.0.0/10 (CGNAT: Alibaba Cloud's metadata service at
+// 100.100.100.200, Tailscale addresses), 198.18.0.0/15, multicast and reserved space. isBlockedAddress
+// also unwraps both spellings of IPv4-mapped IPv6 (`::ffff:127.0.0.1` and
+// `::ffff:7f00:1`), which Chromium routes to the embedded IPv4.
+//
+// Names are judged by isPrivateUseName (lib/egress-proxy.mjs), the rule the
+// browser's egress filter applies: localhost and *.localhost, which Chromium
+// resolves to loopback itself, and the private-use suffixes .local, .internal
+// and .home.arpa.
 
 // Lowercase, strip IPv6 brackets, strip FQDN trailing dot. The `hostname`
 // returned by `new URL(...)` is already percent-decoded and IDNA-normalized,
@@ -137,20 +210,9 @@ function normalizeHost(rawHostname) {
   return h;
 }
 
-// IPv4-mapped IPv6 (RFC 4291 §2.5.5.2): `::ffff:0:0/96` routes to the embedded
-// IPv4 address. Two textual forms — dotted (`::ffff:127.0.0.1`) and pure-hex
-// (`::ffff:7f00:1`). Return the embedded IPv4 in dotted-decimal form, or null
-// if `host` is not an IPv4-mapped IPv6.
-function extractMappedIPv4(host) {
-  const dotted = host.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (dotted) return dotted[1];
-  const hex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (hex) {
-    const a = parseInt(hex[1], 16);
-    const b = parseInt(hex[2], 16);
-    return `${(a >> 8) & 0xff}.${a & 0xff}.${(b >> 8) & 0xff}.${b & 0xff}`;
-  }
-  return null;
+// Is this (already normalized) host one the browser must never be sent to?
+function isPrivateHost(host) {
+  return isIP(host) ? isBlockedAddress(host) : isPrivateUseName(host);
 }
 
 // Returns null when the URL is safe to fetch, otherwise a structured guard
@@ -169,18 +231,17 @@ export function rejectPrivateOrInvalid(url) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { code: 'unsupported_protocol', reason: `unsupported protocol ${parsed.protocol}` };
   }
-  const host = normalizeHost(parsed.hostname);
-  const mappedIPv4 = extractMappedIPv4(host);
-  const candidates = mappedIPv4 ? [host, mappedIPv4] : [host];
-  for (const candidate of candidates) {
-    if (PRIVATE_HOST_PATTERNS.some((pattern) => pattern.test(candidate))) {
-      return { code: 'blocked_host', reason: `blocked host ${parsed.hostname}` };
-    }
+  if (isPrivateHost(normalizeHost(parsed.hostname))) {
+    return { code: 'blocked_host', reason: `blocked host ${parsed.hostname}` };
   }
   return null;
 }
 
 const dnsCache = new Map();
+// Hold failures for 30 s, the same TTL as providers/_dns-cache.mjs, so an outage
+// is not pinned for the whole process. Unlike that cache, this includes NXDOMAIN:
+// resolveViaDns turns all lookup failures into an empty answer.
+const DNS_NEGATIVE_TTL_MS = 30_000;
 
 // Real DNS: resolve4 + resolve6 + lookup, each tolerant of its own failure, so a
 // host that only answers on one of the three still yields an address list.
@@ -229,8 +290,9 @@ export function setHostResolver(resolver) {
 async function resolveDnsCached(hostname) {
   if (dnsCache.has(hostname)) {
     const cached = dnsCache.get(hostname);
-    if (cached instanceof Error) throw cached;
-    return cached;
+    if (Array.isArray(cached)) return cached;
+    if (Date.now() < cached.expiresAt) throw cached.error;
+    dnsCache.delete(hostname);
   }
   try {
     const addresses = await hostResolver(hostname);
@@ -246,7 +308,9 @@ async function resolveDnsCached(hostname) {
     dnsCache.set(hostname, addresses);
     return addresses;
   } catch (err) {
-    dnsCache.set(hostname, err);
+    if (!Array.isArray(dnsCache.get(hostname))) {
+      dnsCache.set(hostname, { error: err, expiresAt: Date.now() + DNS_NEGATIVE_TTL_MS });
+    }
     throw err;
   }
 }
@@ -261,20 +325,31 @@ export async function validateUrlSecurity(urlString) {
   const hostname = url.hostname;
   const host = normalizeHost(hostname);
   const addresses = await resolveDnsCached(host);
+  // Every private address, not only the first: whether a DNS filter gave the
+  // answer depends on all of them.
+  const blocked = [];
   for (const ip of addresses) {
     const norm = normalizeHost(ip);
-    const mapped = extractMappedIPv4(norm);
-    const candidates = mapped ? [norm, mapped] : [norm];
-    for (const candidate of candidates) {
-      if (PRIVATE_HOST_PATTERNS.some((pattern) => pattern.test(candidate))) {
-        throw new Error(`Access denied: Egress guard blocked private target IP ${ip}`);
-      }
-    }
+    if (isBlockedAddress(norm)) blocked.push({ ip, hit: norm });
+  }
+  if (blocked.length > 0) {
+    const denied = new Error(`Access denied: Egress guard blocked private target IP ${blocked[0].ip}`);
+    if (blocked.every(({ hit }) => isSinkholeAddress(hit))) denied.livenessCode = 'dns_sinkhole';
+    throw denied;
   }
 }
 
 // Rediscovery can navigate a newly created page before its first liveness
 // check. Install the same URL/DNS guards before that search as well.
+let suppressedSubresourceBlocks = 0;
+
+/** How many subresource requests were aborted for having no usable address since the last call (then resets). */
+export function takeSuppressedBlockCount() {
+  const n = suppressedSubresourceBlocks;
+  suppressedSubresourceBlocks = 0;
+  return n;
+}
+
 export async function installLivenessRouteGuard(page) {
   if (page && typeof page.route === 'function' && !page._routeInterceptorRegistered) {
     page._routeInterceptorRegistered = true;
@@ -290,7 +365,6 @@ export async function installLivenessRouteGuard(page) {
         await validateUrlSecurity(requestUrl);
         return route.continue();
       } catch (err) {
-        console.warn(`Blocked request to restricted destination (DNS): ${requestUrl} - ${err.message}`);
         // A host that resolves to nothing is a DEAD THIRD-PARTY SCRIPT, not a
         // statement about the posting. Measured 2026-08-14 over a 217-URL
         // recheck: 78 live postings were returned as `uncertain` because an
@@ -300,10 +374,26 @@ export async function installLivenessRouteGuard(page) {
         // opened by hand to confirm: 11,178 characters of live posting and a
         // working apply control, called uncertain because of a dead tracker.
         //
+        // A tracker the user's own DNS filter blocks says nothing about the
+        // posting either. validateUrlSecurity tags that answer `dns_sinkhole`.
+        // Measured 2026-10-11 over 35 postings on 19 boards, with Control D
+        // as the resolver: 20 read blocked_host because of Google Analytics,
+        // DoubleClick, Cloudflare Insights, LinkedIn's scripts and the like, and
+        // 11 of the 20 had a visible apply control. AdGuard DNS: 12 blocked_host.
+        //
         // The request is still aborted either way, so the egress guard loses
         // nothing. Only the VERDICT stops being poisoned, and only for a
-        // subresource: if the main document itself cannot resolve, that is a
+        // subresource: if the main document itself has no usable address, that is a
         // real finding about the posting and still counts.
+        //
+        // It counts as `uncertain` under its DNS tag, though, not as `blocked_host`.
+        // That code says the URL points into private space, and `scan --verify`
+        // records it as skipped_blocked_host, for good. No usable address can just
+        // as well be a DNS outage or the user's own filter, which say nothing lasting
+        // about the URL. The catch in checkUrlLiveness treats a DNS failure as
+        // transient for the same reason, and `--verify` keeps this verdict as it
+        // keeps a navigation_error.
+        //
         // Whether this was the main document or a subresource can only be asked
         // of a real Playwright request. Callers may pass a lighter route double
         // (the test suite does, with request() returning just a url()), and for
@@ -318,8 +408,17 @@ export async function installLivenessRouteGuard(page) {
         const isMainDocument = canTell
           ? request.isNavigationRequest() && request.frame() === page.mainFrame()
           : true;
-        if (err?.livenessCode !== 'dns_no_addresses' || isMainDocument) {
+        const noUsableAddress = err?.livenessCode === 'dns_no_addresses' || err?.livenessCode === 'dns_sinkhole';
+        // A subresource with no usable address is counted, not logged: with a DNS
+        // filter on, every page logged a line per tracker request (440 lines over
+        // 142 postings on 2026-10-16) and buried the verdicts. Everything that
+        // bears on a verdict — the main document, a private address — still logs.
+        if (noUsableAddress && !isMainDocument) suppressedSubresourceBlocks++;
+        else console.warn(`Blocked request to restricted destination (DNS): ${requestUrl} - ${err.message}`);
+        if (!noUsableAddress) {
           page._blockedByGuard = { code: 'blocked_host', reason: err.message };
+        } else if (isMainDocument) {
+          page._blockedByGuard = { code: err.livenessCode, reason: err.message };
         }
         return route.abort('blockedbyclient');
       }
@@ -327,7 +426,286 @@ export async function installLivenessRouteGuard(page) {
   }
 }
 
-export async function checkUrlLiveness(page, url, { extraSettleMs = 0 } = {}) {
+// One navigation of the page (a goto or a reload). If it fails, wait for the
+// main frame to commit Chromium's error page, so the page is settled for
+// whatever navigates it next (see FAILED_NAVIGATION_COMMIT_MS). No other
+// navigation ends the wait: a child frame's, or the old page changing its own
+// URL (a fragment or history change fires framenavigated too), would let the
+// next goto start before the error page commits and interrupts it. A lighter
+// page double without waitForEvent skips the wait.
+async function navigateSettled(page, navigate) {
+  try {
+    return await navigate();
+  } catch (err) {
+    const canWait = typeof page.waitForEvent === 'function' && typeof page.mainFrame === 'function';
+    if (canWait && err?.name !== 'TimeoutError') {
+      await page
+        .waitForEvent('framenavigated', {
+          predicate: (frame) => frame === page.mainFrame() && frame.url().startsWith('chrome-error:'),
+          timeout: FAILED_NAVIGATION_COMMIT_MS,
+        })
+        .catch(() => {});
+    }
+    throw err;
+  }
+}
+
+// A navigation that times out is retried once with a longer budget. A slow
+// careers page (block.xyz took >15 s on a cold load) is live but was answered
+// `uncertain` and stayed unresolved in the queue. Only a timeout earns the retry:
+// a refused connection, a DNS failure or a guard block fails exactly the same way
+// the second time, and the guard verdict must win as before.
+export const NAVIGATE_RETRY_TIMEOUT_MS = 30_000;
+
+export async function gotoWithTimeoutRetry(page, url, {
+  timeoutMs = NAVIGATE_TIMEOUT_MS,
+  retryTimeoutMs = NAVIGATE_RETRY_TIMEOUT_MS,
+} = {}) {
+  const go = (timeout) => navigateSettled(page, () => page.goto(url, { waitUntil: 'domcontentloaded', timeout }));
+  try {
+    return await go(timeoutMs);
+  } catch (err) {
+    if (err?.name !== 'TimeoutError' || page?._blockedByGuard || !(retryTimeoutMs > timeoutMs)) throw err;
+    return go(retryTimeoutMs);
+  }
+}
+
+export const extractApplyControls = ({ postingId, postingSegment, pageUrl, idPattern }) => {
+  // Page chrome (nav, header, footer) is skipped because its links are the
+  // site's own: Jobs, Careers, Sign in. A link to this posting's own page,
+  // on the page's own origin, is not chrome, wherever it sits; a link to
+  // another site says nothing about this page's posting, even with its id
+  // in the path. Tech in Asia puts its only Apply control,
+  // "APPLY FOR JOB" -> /jobs/<id>/apply, in the page header: measured
+  // 2026-10-22, 20 of 20 live postings read no_apply_control without this,
+  // and 40 of 40 closed ones answer "Job not found" with no such link. Only
+  // the path counts, so a sign-in link that carries the posting in its
+  // return address (?returnUrl=/jobs/<id>) is still chrome, and so is a
+  // link back into this page under another query, fragment or trailing
+  // slash, such as a skip link to #main-content. A sign-in or sign-up page
+  // is chrome even under the posting's own path (/jobs/<id>/login): it is
+  // the site's sign-in, not the posting. In a frame, the page the
+  // frame sits in is this page too; its address is passed in, because a
+  // frame sandboxed without allow-same-origin cannot read window.top. The
+  // id has to be the link's own: its last path segment that carries an id,
+  // whole, so posting 12345 claims neither /jobs/123456/apply nor
+  // /jobs/job-12345/apply, nor /jobs/12345/related/67890/apply, whose own
+  // posting is 67890. A posting whose own segment carries the id with more
+  // around it claims that whole segment too: posting job-12345 claims
+  // /jobs/job-12345/apply.
+  const idBearing = new RegExp(idPattern, 'i');
+  const signIn = /^(?:log-?in|sign[-_]?(?:in|up)|register)(?:\.\w+)?$/;
+  const linksToPosting = (element) => {
+    const href = postingId && element.getAttribute('href');
+    if (!href) return false;
+    try {
+      const target = new URL(href, document.baseURI);
+      const pageKey = (u) => u.origin + u.pathname.replace(/\/+$/, '');
+      const thisPage = [location.href, pageUrl].map((u) => pageKey(new URL(u)));
+      if (thisPage.includes(pageKey(target))) return false;
+      if (target.origin !== new URL(pageUrl).origin) return false;
+      const segments = target.pathname.toLowerCase().split('/');
+      if (segments.some((s) => signIn.test(s))) return false;
+      const own = segments.filter((s) => idBearing.test(s)).pop();
+      return own === postingId || own === postingSegment;
+    } catch {
+      return false;
+    }
+  };
+
+  // A sticky sub-nav can hold the posting's only Apply control as an in-page
+  // anchor: Shopify's careers page puts "Apply now" -> #apply in a <nav>, so
+  // every live posting read no_apply_control. A bare "#apply..." href in the
+  // chrome is that control, unless its label is a skip link ("Skip to apply"),
+  // which is the site's own accessibility shortcut and stays chrome. Only the
+  // bare fragment counts: the same link spelled with the page's address, and
+  // any other fragment, keep the chrome rule above.
+  const isOwnApplyAnchor = (element) => {
+    const href = element.getAttribute('href') || '';
+    if (!/^#apply/i.test(href)) return false;
+    const label = [element.innerText, element.getAttribute('aria-label'), element.getAttribute('title')]
+      .filter(Boolean).join(' ');
+    return !/\bskip\b/i.test(label);
+  };
+
+  // A design-system button is a custom element: UKG Pro (UltiPro) renders
+  // Apply as <ukg-button>Apply now</ukg-button>, with no role on it. The
+  // native <button> inside its shadow root has no text of its own (the
+  // label is slotted in), so the element itself is the control to read.
+  // No selector matches a tag-name suffix, hence the filter.
+  //
+  // Controls inside open shadow roots count too. Salesforce Experience Cloud
+  // renders a posting's "Apply for this Position" as a <button> eight shadow
+  // roots deep (lightning-button inside a flow screen), which
+  // document.querySelectorAll never reaches: a live posting on a Salesforce
+  // careers site read no_apply_control (2026-12-04). closest() stops at a shadow root, so the
+  // chrome and aria-hidden tests climb through each slot and host to the document.
+  const roots = [document];
+  for (let i = 0; i < roots.length; i += 1) {
+    for (const element of roots[i].querySelectorAll('*')) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+    }
+  }
+  // The ancestor chain as the page renders it: a slotted element sits under
+  // its slot, and a shadow root under its host.
+  const closestComposed = (element, selector) => {
+    for (let node = element; node;) {
+      if (node.nodeType === Node.ELEMENT_NODE && node.matches(selector)) return node;
+      if (node.assignedSlot) node = node.assignedSlot;
+      else if (node.parentNode instanceof ShadowRoot) node = node.parentNode.host;
+      else node = node.parentNode;
+    }
+    return null;
+  };
+  const customButtons = roots.flatMap((root) => Array.from(root.querySelectorAll('*'))
+    .filter((element) => element.localName.endsWith('-button')));
+  const candidates = roots.flatMap((root) => Array.from(
+    root.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"]')
+  )).concat(customButtons);
+
+  return candidates
+    .filter((element) => {
+      if (closestComposed(element, 'nav, header, footer') && !linksToPosting(element) && !isOwnApplyAnchor(element)) return false;
+      if (closestComposed(element, '[aria-hidden="true"]')) return false;
+
+      const style = window.getComputedStyle(element);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      if (!element.getClientRects().length) return false;
+
+      return Array.from(element.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0);
+    })
+    .map((element) => {
+      const label = [
+        element.innerText,
+        element.value,
+        element.getAttribute('aria-label'),
+        element.getAttribute('title'),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      return label;
+    })
+    .filter(Boolean);
+};
+
+// The page's visible text, including the text inside open shadow roots, which
+// document.body.innerText leaves out. The Apply walk above reads controls in
+// shadow roots, so a closure notice rendered there ("This job has expired")
+// has to be read too, or a closed posting whose banner and button both sit in
+// a component would read active. Text a component also projects through a
+// slot is read twice, which no pattern or length check minds.
+export const readVisibleText = () => {
+  // innerText, which the top level uses, leaves out what is not rendered; an
+  // element's own innerText does not when the element itself is hidden, so
+  // each shadow root's host and direct children are checked here. A hidden
+  // "This job has expired" template must not close a live posting.
+  // A display: contents host has no boxes of its own, so its composed
+  // ancestors (through slots and enclosing shadow hosts) decide: under a
+  // display: none one the whole subtree is hidden, contents or not, and so it
+  // is under a content-visibility: hidden one, which skips rendering its
+  // contents. A closed <details> hides everything but its <summary> through
+  // a pseudo-element whose style no ancestor shows, so it counts the same way
+  // for what is not in its summary; boxes inside it still report client
+  // rects, so the climb has to catch it.
+  const skipsContents = (style) => style.display === 'none' || style.contentVisibility === 'hidden';
+  const closedAround = (up, below) => up.localName === 'details' && !up.open
+    && !(below.localName === 'summary' && below.parentElement === up);
+  const laidOut = (element) => {
+    const style = window.getComputedStyle(element);
+    if (style.display === 'none') return false;
+    const above = (node) => node.assignedSlot ?? node.parentElement ?? node.getRootNode()?.host;
+    for (let below = element, up = above(element); up; below = up, up = above(up)) {
+      if (skipsContents(window.getComputedStyle(up)) || closedAround(up, below)) return false;
+    }
+    return style.display === 'contents' || element.getClientRects().length > 0;
+  };
+  // visibility, unlike the above, can be turned back on by a descendant, so a
+  // hidden host or wrapper does not rule out what is inside it.
+  const invisible = (element) => window.getComputedStyle(element).visibility === 'hidden';
+  const parts = [document.body?.innerText ?? ''];
+  // Direct children, text nodes included: a root can hold the notice as bare
+  // text ("This job has expired<button>Apply</button>"). innerText leaves out
+  // invisible text and keeps visible descendants, but only for an element
+  // with a box; a display: contents one has none, so its children are read
+  // the same way in its place, and a descendant that turns visibility back on
+  // under a hidden wrapper is still read. A slot with nodes assigned shows
+  // them, not its fallback, and they are read where they live. Bare text in
+  // a closed <details> is hidden like its elements. The pieces are joined as
+  // the page lays them out: an inline element continues the sentence, so
+  // "accepted until <span>the position</span> has been filled" stays one
+  // conditional sentence, while a block or <br> starts a new line.
+  const closedDetails = (node) => node.localName === 'details' && !node.open;
+  const readChildren = (parent, styled) => {
+    let text = '';
+    for (const child of parent.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        if (!invisible(styled) && !closedDetails(parent)) text += child.textContent;
+        continue;
+      }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      if (/^(?:style|script|template|link)$/i.test(child.localName) || !laidOut(child)) continue;
+      const display = window.getComputedStyle(child).display;
+      if (display === 'contents') {
+        if (!(child.localName === 'slot' && child.assignedNodes().length)) text += readChildren(child, child);
+        continue;
+      }
+      if (child.localName === 'br') {
+        if (!invisible(child)) text += '\n';
+        continue;
+      }
+      const inner = child.innerText;
+      if (inner && inner.trim()) text += display.startsWith('inline') ? inner : `\n${inner}\n`;
+    }
+    return text;
+  };
+  const roots = [document];
+  for (let i = 0; i < roots.length; i += 1) {
+    const walker = document.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.shadowRoot) roots.push(node.shadowRoot);
+    }
+    // A host with content-visibility: hidden keeps its own box but skips
+    // rendering its contents, its shadow root included.
+    const host = roots[i].host;
+    if (i === 0 || !laidOut(host) || window.getComputedStyle(host).contentVisibility === 'hidden') continue;
+    const text = readChildren(roots[i], host);
+    if (text.trim()) parts.push(text);
+  }
+  return parts.join('\n');
+};
+
+// The posting's id, from the address of the page being read, so a posting
+// reached through a redirect (/jobs/senior-engineer to /jobs/12345) is
+// matched by the address it landed on. A page whose address lost the
+// requested URL's id reads as off the posting whatever its controls (the
+// redirect guard), and one whose own id is another posting's claims
+// nothing in the chrome: /jobs/12345 that lands on
+// /jobs/67890?returnUrl=/jobs/12345 passes the guard, but the page is
+// posting 67890. The id in the last path segment, so a number in the
+// query (?campaign=123456) is not taken for it. When that segment has
+// none, the id in a query parameter that names the posting, and only then
+// the last id in the path: on UltiPro,
+// /JobBoard/{board}/OpportunityDetail?opportunityId={posting}, the path's
+// only id is the board's, and every link under the board's path has it.
+// The segment itself is kept only when the id came from it, so a generic
+// last segment (/jobs/12345/details) claims nothing.
+export const postingIdentity = (address) => {
+  const postingUrl = new URL(address);
+  const lastSegment = postingUrl.pathname.split('/').filter(Boolean).pop() ?? '';
+  const queryId = [...postingUrl.searchParams]
+    .filter(([name]) => POSTING_ID_PARAMS.has(name.toLowerCase()))
+    .map(([, value]) => jobIdToken(value))
+    .find(Boolean);
+  return {
+    postingId: jobIdToken(lastSegment) ?? queryId ?? jobIdToken(postingUrl.pathname),
+    postingSegment: jobIdToken(lastSegment) ? lastSegment.toLowerCase() : null,
+  };
+};
+
+export async function checkUrlLiveness(page, url, { extraSettleMs = 0, timeoutRetry = true, expectedTitle = '' } = {}) {
   const guardError = rejectPrivateOrInvalid(url);
   if (guardError) {
     return { result: 'uncertain', code: guardError.code, reason: guardError.reason };
@@ -337,45 +715,12 @@ export async function checkUrlLiveness(page, url, { extraSettleMs = 0 } = {}) {
   }
   await installLivenessRouteGuard(page);
   try {
-    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAVIGATE_TIMEOUT_MS });
+    const response = await gotoWithTimeoutRetry(page, url, timeoutRetry ? {} : { retryTimeoutMs: 0 });
     const status = response?.status() ?? 0;
 
     // extraSettleMs is slack for the headed retry, where a JS anti-bot
     // interstitial needs a moment to clear before the first read.
     if (extraSettleMs > 0) await page.waitForTimeout(extraSettleMs);
-
-    const extractApplyControls = () => {
-      const candidates = Array.from(
-        document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"]')
-      );
-
-      return candidates
-        .filter((element) => {
-          if (element.closest('nav, header, footer')) return false;
-          if (element.closest('[aria-hidden="true"]')) return false;
-
-          const style = window.getComputedStyle(element);
-          if (style.display === 'none' || style.visibility === 'hidden') return false;
-          if (!element.getClientRects().length) return false;
-
-          return Array.from(element.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0);
-        })
-        .map((element) => {
-          const label = [
-            element.innerText,
-            element.value,
-            element.getAttribute('aria-label'),
-            element.getAttribute('title'),
-          ]
-            .filter(Boolean)
-            .join(' ')
-            .replace(/\s+/g, ' ')
-            .trim();
-
-          return label;
-        })
-        .filter(Boolean);
-    };
 
     // Frame aggregation is an enhancement, never a requirement. Callers may pass
     // a lightweight page object that only implements goto/url/evaluate — the
@@ -383,17 +728,27 @@ export async function checkUrlLiveness(page, url, { extraSettleMs = 0 } = {}) {
     // top-level verdict rather than a navigation_error.
     const supportsFrames = typeof page?.frames === 'function' && typeof page?.mainFrame === 'function';
 
-    const childFrames = (topUrl) =>
-      !supportsFrames
-        ? []
-        : page.frames().filter((frame) => {
-            if (frame === page.mainFrame()) return false;
-            try {
-              return sameOrigin(frame.url() || '', topUrl); // excludes about:blank, ads, tag managers
-            } catch {
-              return false;
-            }
-          });
+    const requested = postingIdentity(url);
+
+    // Same-origin frames, plus a frame on another origin whose own address
+    // names the posting (an embedded ATS; see framesPosting above). The
+    // posting's id is the requested URL's, or the landed URL's after a redirect.
+    const childFrames = (topUrl) => {
+      if (!supportsFrames) return [];
+      let landedId = null;
+      try { landedId = postingIdentity(topUrl).postingId; } catch { /* no id */ }
+      return page.frames().filter((frame) => {
+        if (frame === page.mainFrame()) return false;
+        try {
+          const frameUrl = frame.url() || '';
+          return sameOrigin(frameUrl, topUrl) // excludes about:blank, ads, tag managers
+            || framesPosting(frameUrl, requested.postingId)
+            || framesPosting(frameUrl, landedId);
+        } catch {
+          return false;
+        }
+      });
+    };
 
     // One reading of the page: the top-level document plus every same-origin
     // child frame, so a posting rendered inside a frame and one rendered inline
@@ -401,13 +756,56 @@ export async function checkUrlLiveness(page, url, { extraSettleMs = 0 } = {}) {
     // that detaches or turns cross-origin mid-read is skipped.
     const readPage = async () => {
       const finalUrl = page.url();
-      let bodyText = await page.evaluate(() => document.body?.innerText ?? '');
-      let applyControls = await page.evaluate(extractApplyControls);
+      const landed = postingIdentity(finalUrl);
+      // A redirect that only reissued the posting's id (see reissuedPostingId)
+      // lands on the same posting, so its own links keep counting.
+      const anotherPosting = requested.postingId && landed.postingId !== requested.postingId
+        && !reissuedPostingId(url, finalUrl);
+      const walkArgs = {
+        ...(anotherPosting ? { postingId: null, postingSegment: null } : landed),
+        pageUrl: finalUrl,
+        idPattern: JOB_ID_PATTERN,
+      };
+      let bodyText = await page.evaluate(readVisibleText);
+      let applyControls = await page.evaluate(extractApplyControls, walkArgs);
       for (const frame of childFrames(finalUrl)) {
         try {
-          const text = await frame.evaluate(() => document.body?.innerText ?? '');
+          const text = await frame.evaluate(readVisibleText);
           if (text && text.trim()) bodyText += '\n' + text;
-          applyControls = applyControls.concat(await frame.evaluate(extractApplyControls));
+          // A frame admitted from another origin (an embedded ATS) links to
+          // the posting on its own origin, so its own address is the page its
+          // links are judged against. A same-origin frame keeps the top
+          // page's address, which a sandboxed frame cannot read itself.
+          // Its links are matched against the id that admitted it: the
+          // requested id, or the landed one, which differ after a redirect
+          // that reissued the posting's id.
+          let frameArgs = walkArgs;
+          if (!sameOrigin(frame.url() || '', finalUrl)) {
+            // The admitting identity's full segment comes along with its id,
+            // so a frame admitted by ?token=6275633004 under /jobs/job-6275633004
+            // still owns its /jobs/job-6275633004/application link. An id
+            // that came without a segment of its own (a redirect that
+            // reissued it into /careers/10070/engineer) keeps the ATS's
+            // job- spelling, so /acme/job-10070/application still counts.
+            const admitting = [requested, anotherPosting ? null : landed]
+              .find((identity) => identity && framesPosting(frame.url(), identity.postingId));
+            const admittingId = admitting?.postingId ?? null;
+            // The frame's own segment for that id comes first: a frame at
+            // /org/job-6275633004?token=6275633004 under /job-detail/6275633004
+            // owns /org/job-6275633004/application, whatever the page's spelling.
+            // A bare id segment adds nothing: the id itself already matches it.
+            const frameSegment = admittingId
+              ? new URL(frame.url()).pathname.toLowerCase().split('/')
+                .filter((segment) => segment !== admittingId && jobIdToken(segment) === admittingId).pop()
+              : undefined;
+            frameArgs = {
+              ...walkArgs,
+              postingId: admittingId,
+              postingSegment: frameSegment ?? admitting?.postingSegment ?? (admittingId ? `job-${admittingId}` : null),
+              pageUrl: frame.url(),
+            };
+          }
+          applyControls = applyControls.concat(await frame.evaluate(extractApplyControls, frameArgs));
         } catch {
           // detached or cross-origin mid-read; the rest of the reading still stands
         }
@@ -432,7 +830,7 @@ export async function checkUrlLiveness(page, url, { extraSettleMs = 0 } = {}) {
         try {
           reading = await readPage();
           lastError = null;
-          const { code } = classifyLiveness({ status: pageStatus, requestedUrl: url, ...reading });
+          const { code } = classifyLiveness({ status: pageStatus, requestedUrl: url, expectedTitle, ...reading });
           hydrating = HYDRATING_CODES.has(code);
           if (!hydrating) break;
         } catch (err) {
@@ -496,7 +894,7 @@ export async function checkUrlLiveness(page, url, { extraSettleMs = 0 } = {}) {
 
     const reading = await pollPage(status);
     const { finalUrl } = reading;
-    let verdict = classifyLiveness({ status, requestedUrl: url, ...reading });
+    let verdict = classifyLiveness({ status, requestedUrl: url, expectedTitle, ...reading });
 
     // See BAMBOOHR_HOSTS above. Only fires on the specific verdict this
     // render race produces (a short/empty body, not an explicit closure
@@ -506,10 +904,11 @@ export async function checkUrlLiveness(page, url, { extraSettleMs = 0 } = {}) {
       try { host = new URL(finalUrl || url).hostname; } catch { /* leave empty, retry test below just fails closed */ }
       if (isBambooHrHost(host)) {
         try {
-          const reloadResponse = await page.reload({ waitUntil: 'domcontentloaded', timeout: NAVIGATE_TIMEOUT_MS });
+          const reloadResponse = await navigateSettled(page, () =>
+            page.reload({ waitUntil: 'domcontentloaded', timeout: NAVIGATE_TIMEOUT_MS }));
           const reloadStatus = reloadResponse?.status() ?? status;
           const reloaded = await pollPage(reloadStatus);
-          const reloadVerdict = classifyLiveness({ status: reloadStatus, requestedUrl: url, ...reloaded });
+          const reloadVerdict = classifyLiveness({ status: reloadStatus, requestedUrl: url, expectedTitle, ...reloaded });
           const stillNotFound = reloadVerdict.code === 'insufficient_content' || reloadVerdict.code === 'listing_page';
           verdict = !stillNotFound
             ? { ...reloadVerdict, reason: `${reloadVerdict.reason} (after BambooHR reload retry)` }
@@ -526,6 +925,46 @@ export async function checkUrlLiveness(page, url, { extraSettleMs = 0 } = {}) {
             reason: `BambooHR reload retry failed: ${err.message.split('\n')[0]}`,
           };
         }
+      }
+    }
+
+    // A page still empty when the poll gives up (after the frame wait, if a
+    // same-origin frame is present) has shown nothing: no posting, no closure
+    // notice, no error page. AGENTS.md calls a loading placeholder unconfirmed,
+    // not closed, and a false `expired` is the expensive direction (see the
+    // iCIMS note above). Measured over 218 loads on 17 ATS: 18 were still empty
+    // when the poll ended, 16 of them live postings. Only a body with no text at
+    // all qualifies: a short page ("Page not found", a header and footer) keeps
+    // insufficient_content, also `uncertain` but with a code that says the page
+    // did render something.
+    if (verdict.code === 'insufficient_content' && !reading.bodyText.trim()) {
+      const documentText = await response?.text?.().catch(() => null);
+      verdict = status >= 200 && status < 300 && documentText?.trim() === ''
+        ? {
+            result: 'uncertain',
+            code: 'empty_document',
+            reason: `HTTP ${status} with an empty document — nothing to read or render`,
+          }
+        : {
+            result: 'uncertain',
+            code: 'empty_page',
+            reason: 'page still empty when the poll ended — not trusted as evidence of removal',
+          };
+    }
+
+    // Workday renders its posting client-side and has an authoritative per-job
+    // API (404 = removed, 403 S22 = withdrawn) that rung 1 reads first. The
+    // browser only runs when that API call was inconclusive (egress proxy
+    // error, 429, timeout), and there a thin shell is a render failure, not a
+    // closure: live postings were written as skipped_expired this way on the
+    // day they were first seen.
+    if (verdict.code === 'insufficient_content') {
+      if (atsVendorOf(url) === 'workday') {
+        verdict = {
+          result: 'uncertain',
+          code: 'workday_render_unconfirmed',
+          reason: 'Workday page did not render the posting and its API was inconclusive — not trusted as evidence of removal',
+        };
       }
     }
 
@@ -561,7 +1000,7 @@ export function isChallengeResult(result) {
 // across URLs. Headed Chromium needs a display, so launch can fail in headless/CI
 // environments — in that case get() returns null and callers degrade to the
 // headless result (challenge stays uncertain, never falsely expired).
-export function createHeadedPageProvider(chromium) {
+export function createHeadedPageProvider(chromium, browserContext = {}) {
   let browser = null;
   let page = null;
   let launchFailed = false;
@@ -598,7 +1037,8 @@ export function createHeadedPageProvider(chromium) {
       if (page) return page;
       if (launchFailed) return null;
       try {
-        browser = await chromium.launch({ headless: false });
+        const args = withWindowPosition();
+        browser = await chromium.launch(browserLaunchOptions(args.length ? { headless: false, args } : { headless: false }, browserContext));
         const context = await browser.newContext(LIVENESS_CONTEXT_OPTIONS);
         page = await context.newPage();
         return page;
@@ -627,16 +1067,38 @@ export function createHeadedPageProvider(chromium) {
 // blocked by an anti-bot wall. The headed result wins when it actually sees the
 // page; if the retry is still blocked (or no headed page is available) the
 // original uncertain result is kept — we never upgrade a block to expired.
-export async function checkUrlLivenessWithFallback(page, url, { getHeadedPage } = {}) {
-  const first = await checkUrlLiveness(page, url);
+//
+// `robotsGate(url) -> { allowed, reason }` (robots-check.mjs robotsAllows in
+// both real callers) is consulted only once the headless result is a
+// challenge, and before a headed page is asked for, so a site whose robots.txt
+// does not permit the path never gets the headed retry, which exists only to
+// get past its bot wall (#5776). A skip keeps the headless verdict, result and
+// code unchanged, with the reason extended: it can drop an escalation, never a
+// posting, because `uncertain` is never recorded as expired. A gate that throws
+// counts as a skip. With no gate passed, the retry runs as it always did.
+export async function checkUrlLivenessWithFallback(page, url, { getHeadedPage, robotsGate, expectedTitle = '' } = {}) {
+  const first = await checkUrlLiveness(page, url, { expectedTitle });
   if (!getHeadedPage || !isChallengeResult(first)) {
     return first;
+  }
+  if (robotsGate) {
+    let gate;
+    try {
+      gate = await robotsGate(url);
+    } catch (err) {
+      gate = { allowed: false, reason: `check failed (${String(err?.message ?? err).split('\n')[0]})` };
+    }
+    if (gate?.allowed !== true) {
+      return { ...first, reason: `${first.reason} (headed retry skipped: robots.txt ${gate?.reason ?? 'gave no verdict'})` };
+    }
   }
   const headedPage = await getHeadedPage();
   if (!headedPage) {
     return first;
   }
-  const second = await checkUrlLiveness(headedPage, url, { extraSettleMs: 3_000 });
+  // The headed retry is for an anti-bot wall, which loaded; it does not also
+  // earn the slow-page retry, which would push one URL past a minute.
+  const second = await checkUrlLiveness(headedPage, url, { extraSettleMs: 3_000, timeoutRetry: false, expectedTitle });
   if (isChallengeResult(second)) {
     return { ...second, reason: `${second.reason} (headed retry also blocked)` };
   }

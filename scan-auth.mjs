@@ -26,6 +26,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, unl
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
+import { localToday } from './lib/local-today.mjs';
+import { shouldDedupScanHistoryRow, scanHistoryPolicy } from './scan.mjs';
+import { printScanSummaryHeader } from './lib/scan-summary-marker.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -410,7 +413,7 @@ async function scanLinkedIn(keywords, options = {}) {
 
   const resolvedDate = resolveDatePosted(datePosted);
   const results = [];
-  const seenUrls = loadSeenUrls();
+  const seenUrls = loadSeenUrls(options.portalsConfig);
   let skippedEmployerBlock = 0;
   let skippedTitleFilter = 0;
   let skippedDupe = 0;
@@ -537,7 +540,7 @@ async function genericScan(portal, keywords, options = {}) {
           delayBetweenSearchesMs = [5000, 15000], employerBlocklist = [] } = options;
 
   const results = [];
-  const seenUrls = loadSeenUrls();
+  const seenUrls = loadSeenUrls(options.portalsConfig);
 
   for (const kw of keywords) {
     const searchUrl = p.buildSearchUrl(kw);
@@ -588,14 +591,19 @@ async function genericScan(portal, keywords, options = {}) {
 
 // ── Dedup ────────────────────────────────────────────────────────────
 
-function loadSeenUrls() {
+function loadSeenUrls(portalsConfig) {
   const seen = new Set();
+  const recheckAfterDays = scanHistoryPolicy(portalsConfig).recheckAfterDays;
 
   if (existsSync(SCAN_HISTORY_PATH)) {
     const lines = readFileSync(SCAN_HISTORY_PATH, 'utf-8').split('\n');
     for (const line of lines.slice(1)) {
-      const url = line.split('\t')[0];
-      if (url) seen.add(url);
+      const [url, firstSeen] = line.split('\t');
+      if (!url) continue;
+      // Honor the recheck window: a row older than recheck_after_days is
+      // releasable again, the same rule scan.mjs applies to its own dedupe.
+      if (recheckAfterDays != null && !shouldDedupScanHistoryRow({ firstSeen }, { recheckAfterDays })) continue;
+      seen.add(url);
     }
   }
 
@@ -689,9 +697,9 @@ async function main() {
   if (existsSync(PORTALS_PATH)) {
     try {
       const { readFileSync: rfSync } = await import('fs');
-      const yaml = require('js-yaml');
+      const { loadYaml } = await import('./lib/yaml-document.mjs');
       const raw = rfSync(PORTALS_PATH, 'utf-8');
-      const config = yaml.load(raw);
+      const config = loadYaml(raw);
       portalsConfig = config;
 
       // Extract linkedin_searches config
@@ -797,7 +805,7 @@ async function main() {
     }
 
     console.log(`\n${'━'.repeat(45)}`);
-    console.log(`Auth Scan — ${PORTALS[portal].name} — ${new Date().toISOString().slice(0, 10)}`);
+    console.log(`Auth Scan — ${PORTALS[portal].name} — ${localToday()}`);
     console.log(`${'━'.repeat(45)}`);
     console.log(`Keywords: ${keywords.join(', ')}`);
     console.log(`Date posted: ${linkedinSearchConfig.datePosted}`);
@@ -808,11 +816,13 @@ async function main() {
       offers = await scanLinkedIn(keywords, {
         ...linkedinSearchConfig,
         titleFilter: portalsConfig.title_filter,
+        portalsConfig,
       });
     } else {
       offers = await genericScan(portal, keywords, {
         ...linkedinSearchConfig,
         titleFilter: portalsConfig.title_filter,
+        portalsConfig,
       });
     }
 
@@ -821,7 +831,8 @@ async function main() {
     const filtered = offers.filter(o => titleFilter(o.title));
     const titleFiltered = offers.length - filtered.length;
 
-    console.log(`\n${'━'.repeat(45)}`);
+    console.log('');
+    printScanSummaryHeader('Auth Scan', localToday());
     console.log(`Results:`);
     console.log(`  Total scraped:    ${offers.length}`);
     console.log(`  Title-filtered:   ${titleFiltered} removed`);
@@ -829,7 +840,7 @@ async function main() {
 
     if (!dryRun && filtered.length > 0) {
       appendToPipeline(filtered);
-      appendToScanHistory(filtered, new Date().toISOString().slice(0, 10));
+      appendToScanHistory(filtered, localToday());
       console.log(`\n✅ Saved ${filtered.length} offers to ${PIPELINE_PATH}`);
     } else if (dryRun) {
       console.log(`\n(dry run — no files written)`);

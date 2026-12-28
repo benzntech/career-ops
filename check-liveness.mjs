@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * check-liveness.mjs — Playwright job link liveness checker
+ * check-liveness.mjs — chrome-use job link liveness checker
  *
  * Tests whether job posting URLs are still active or have expired.
  * A verdict says whether the posting is still listed, never whether an
@@ -10,7 +10,7 @@
  * line that says so, and the run reads no candidacy evidence (#9028).
  * Uses the same detection logic as scan.md step 7.5.
  * Zero Claude API tokens. Two rungs: a free public-API check first
- * (liveness-api.mjs, no browser), then Playwright for everything else.
+ * (liveness-api.mjs, no browser), then chrome-use for everything else.
  *
  * An `expired` verdict is recorded back into data/scan-history.tsv as a
  * `skipped_expired` row, so a posting confirmed dead once stops resurfacing
@@ -25,14 +25,15 @@
 
 import { readFile } from 'fs/promises';
 import {
-  checkUrlLivenessWithFallback,
-  createHeadedPageProvider,
-  newLivenessPage,
   createHostSpacer,
   takeSuppressedBlockCount,
   rejectPrivateOrInvalid,
   sleep,
 } from './liveness-browser.mjs';
+import {
+  ChromeUseSession,
+  checkUrlLivenessWithChromeUseFallback,
+} from './lib/liveness-chrome-use.mjs';
 import { checkLivenessViaApi } from './liveness-api.mjs';
 import { robotsAllows } from './robots-check.mjs';
 import { planExpiredHistoryRows, pendingPipelineUrls, planPendingExpiry, trackerLivenessTargets, DEFAULT_TRACKER_STATUSES, planExpiredDiscards, postingClosedNote, DEFAULT_DISCARD_STATUSES, discardableExpiredUrls, trackerTargetLabel, livenessScopeLines } from './liveness-core.mjs';
@@ -49,8 +50,6 @@ import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { getCareerOpsRoot, resolveTrackerPath } from './path-resolver.mjs';
 import { loadCanonicalStates } from './tracker-utils.mjs';
-import { browserLaunchOptions } from './lib/browser-launch.mjs';
-import { playwrightInstallHint } from './lib/playwright-install-hint.mjs';
 
 const USAGE = `Usage:
   node check-liveness.mjs [--no-fallback] [--throttle[=ms]] [--no-record] <url1> [url2] ...
@@ -390,22 +389,18 @@ async function main() {
   ].filter(Boolean);
   console.log(`Checking ${urls.length} URL(s)...${notes.length ? ` (${notes.join(', ')})` : ''}\n`);
 
-  // Lazy browser: the API rung resolves ATS postings with no browser at all, so we
-  // only launch Playwright if a URL actually needs the fallback.
-  let browser = null, page = null, headed = null;
-  async function ensureBrowser() {
-    if (browser) return;
-    const { chromium } = await import('./lib/hardened-chromium.mjs');
-    const launched = await chromium.launch(browserLaunchOptions({ headless: true }));
-    try {
-      page = await newLivenessPage(launched);
-      headed = noFallback ? null : createHeadedPageProvider(chromium);
-    } catch (err) {
-      // Never leave a launched process behind when setup fails half way.
-      await launched.close().catch(() => {});
-      throw err;
-    }
-    browser = launched;
+  // Lazy chrome-use session: the API rung resolves ATS postings with no browser
+  // at all, so we only start chrome-use if a URL actually needs the fallback.
+  const sessionId = `liveness-${process.pid}`;
+  let session = null, headedSession = null;
+  function ensureSession() {
+    if (!session) session = new ChromeUseSession(sessionId, { headed: false });
+    return session;
+  }
+  function getHeadedSession() {
+    if (noFallback) return null;
+    if (!headedSession) headedSession = new ChromeUseSession(`${sessionId}-headed`, { headed: true });
+    return headedSession;
   }
 
   let active = 0, expired = 0, uncertain = 0, viaApi = 0;
@@ -417,7 +412,7 @@ async function main() {
   // once per run, not once per posting.
   const boardCache = new Map();
 
-  // Sequential — project rule: never Playwright in parallel
+  // Sequential — one chrome-use session reused across the batch
   for (let i = 0; i < urls.length; i++) {
     const url = urls[i];
     let result, reason, code;
@@ -432,20 +427,19 @@ async function main() {
       ({ reason, code } = guard);
       result = 'uncertain';
     } else {
-      // Rung 2: Playwright — handles non-ATS pages and inconclusive API results.
-      // A browser that will not launch (missing binaries after a Playwright
-      // update, no display) must not end the batch: every URL after it would
-      // lose its verdict, including API-checkable ATS URLs that never needed
-      // the browser. Report the URLs that needed it as uncertain with the
-      // install hint and keep going; the exit code still reflects that they
-      // were not confirmed.
+      // Rung 2: chrome-use — handles non-ATS pages and inconclusive API results.
+      // A missing chrome-use binary must not end the batch: report affected URLs
+      // as uncertain with an install hint and keep going.
       try {
-        await ensureBrowser();
+        const activeSession = ensureSession();
         const wait = spacer.waitBefore(url);
         if (wait) await sleep(wait);
-        const getHeadedPage = headed ? () => headed.get() : undefined;
         try {
-          ({ result, reason, code } = await checkUrlLivenessWithFallback(page, url, { getHeadedPage, robotsGate: robotsAllows }));
+          ({ result, reason, code } = await checkUrlLivenessWithChromeUseFallback(
+            activeSession,
+            url,
+            { getHeadedSession: noFallback ? undefined : getHeadedSession, robotsGate: robotsAllows },
+          ));
         } finally {
           // A failed visit counts too: that is when a WAF is most likely involved.
           spacer.visited(url);
@@ -453,7 +447,9 @@ async function main() {
       } catch (err) {
         result = 'uncertain';
         code = 'browser_unavailable';
-        const fix = err?.code === 'ERR_MODULE_NOT_FOUND' ? 'run `npm install`' : playwrightInstallHint();
+        const fix = err?.code === 'ENOENT'
+          ? 'install chrome-use (https://github.com/leeguooooo/chrome-use)'
+          : 'verify chrome-use is working';
         reason = `browser unavailable (${String(err?.message ?? err).split('\n')[0]}); ${fix}, and re-run`;
       }
     }
@@ -467,8 +463,8 @@ async function main() {
     verdicts.push({ url, result, code, checkedAt: localStamp() });
   }
 
-  if (headed) await headed.close();
-  if (browser) await browser.close();
+  if (headedSession) await headedSession.close();
+  if (session) await session.close();
 
   console.log(`\nResults: ${active} active  ${expired} expired  ${uncertain} uncertain  (${viaApi} via API, no browser)`);
   // After the Results line, never between a verdict and its reason:

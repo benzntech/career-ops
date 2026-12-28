@@ -5153,7 +5153,7 @@ export function progressTicker(total, { every = PROGRESS_EVERY, write = (line) =
 
 export async function verifyOffers(offers, { headedFallback = false, throttleBaseMs = 0, rediscover = false } = {}, {
   checkApi = checkLivenessViaApi,
-  loadPlaywright = () => import('./lib/hardened-chromium.mjs'),
+  loadPlaywright = null,
   // Consulted before each headed retry (#5776); see robots-check.mjs.
   robotsGate = robotsAllows,
 } = {}) {
@@ -5164,6 +5164,12 @@ export async function verifyOffers(offers, { headedFallback = false, throttleBas
     createHeadedPageProvider, newLivenessPage, installLivenessRouteGuard, jitteredDelayMs, sleep,
     takeSuppressedBlockCount,
   } = await import('./liveness-browser.mjs');
+  const {
+    ChromeUseSession,
+    checkUrlLivenessChromeUse,
+    checkUrlLivenessWithChromeUseFallback,
+    createChromeUsePage,
+  } = await import('./lib/liveness-chrome-use.mjs');
 
   // The HTTP rung can run concurrently; each provider retains its own rate
   // limit inside checkLivenessViaApi. Index results so completion order never
@@ -5178,43 +5184,52 @@ export async function verifyOffers(offers, { headedFallback = false, throttleBas
     try {
       verdicts[i] = await checkApi(verifyTargetUrl(offer));
     } catch (err) {
-      console.warn(`  ⚠️ API verification failed for ${offer.url}; falling back to Playwright: ${err.message}`);
+      console.warn(`  ⚠️ API verification failed for ${offer.url}; falling back to browser: ${err.message}`);
       verdicts[i] = null;
     }
   }), VERIFY_CONCURRENCY);
 
   let browser = null, page = null, headed = null;
+  let session = null, headedSession = null;
   let hadBrowserOffer = false;
   async function browserForOffer() {
-    if (!browser) {
-      let chromium;
-      try {
-        ({ chromium } = await loadPlaywright());
-      } catch (err) {
-        throw new Error(
-          `--verify requires Playwright with Chromium (${playwrightInstallHint()}): ${err.message}`,
-          { cause: err },
-        );
+    if (loadPlaywright) {
+      if (!browser) {
+        let chromium;
+        try {
+          ({ chromium } = await loadPlaywright());
+        } catch (err) {
+          throw new Error(
+            `--verify requires Playwright with Chromium (${playwrightInstallHint()}): ${err.message}`,
+            { cause: err },
+          );
+        }
+        try {
+          browser = await chromium.launch(
+            browserLaunchOptions(
+              { headless: true },
+              { projectRoot: DATA_ROOT, processEnv: BROWSER_PROCESS_ENV },
+            ),
+          );
+        } catch (err) {
+          throw new Error(
+            `--verify could not launch Chromium (${playwrightInstallHint()}, or re-run without --verify): ${err.message}`,
+            { cause: err },
+          );
+        }
+        page = await newLivenessPage(browser);
+        await installLivenessRouteGuard(page);
+        headed = headedFallback ? createHeadedPageProvider(chromium, {
+          projectRoot: DATA_ROOT,
+          processEnv: BROWSER_PROCESS_ENV,
+        }) : null;
       }
-      try {
-        browser = await chromium.launch(
-          browserLaunchOptions(
-            { headless: true },
-            { projectRoot: DATA_ROOT, processEnv: BROWSER_PROCESS_ENV },
-          ),
-        );
-      } catch (err) {
-        throw new Error(
-          `--verify could not launch Chromium (${playwrightInstallHint()}, or re-run without --verify): ${err.message}`,
-          { cause: err },
-        );
+    } else if (!session) {
+      session = new ChromeUseSession(`scan-verify-${process.pid}`, { headed: false });
+      page = createChromeUsePage(session);
+      if (headedFallback) {
+        headedSession = new ChromeUseSession(`scan-verify-${process.pid}-headed`, { headed: true });
       }
-      page = await newLivenessPage(browser);
-      await installLivenessRouteGuard(page);
-      headed = headedFallback ? createHeadedPageProvider(chromium, {
-        projectRoot: DATA_ROOT,
-        processEnv: BROWSER_PROCESS_ENV,
-      }) : null;
     }
     // Space only browser work, including a search after an API 404 and the
     // offer after a successful migration. API-only verdicts need no WAF delay.
@@ -5223,9 +5238,16 @@ export async function verifyOffers(offers, { headedFallback = false, throttleBas
     hadBrowserOffer = true;
     return page;
   }
-  const checkPage = (page, url, expectedTitle = '') => headed
-    ? checkUrlLivenessWithFallback(page, url, { getHeadedPage: () => headed.get(), robotsGate, expectedTitle })
-    : checkUrlLiveness(page, url, { expectedTitle });
+  const checkPage = (page, url, expectedTitle = '') => {
+    if (loadPlaywright) {
+      return headed
+        ? checkUrlLivenessWithFallback(page, url, { getHeadedPage: () => headed.get(), robotsGate, expectedTitle })
+        : checkUrlLiveness(page, url, { expectedTitle });
+    }
+    return headedSession
+      ? checkUrlLivenessWithChromeUseFallback(session, url, { getHeadedSession: () => headedSession, robotsGate, expectedTitle })
+      : checkUrlLivenessChromeUse(session, url, { expectedTitle });
+  };
 
   // Two permanent buckets, one observational, one transient passthrough:
   //   verified  → active pages, transient nav errors and a still-empty page
@@ -5312,8 +5334,10 @@ export async function verifyOffers(offers, { headedFallback = false, throttleBas
   } finally {
     try {
       if (headed) await headed.close();
+      if (headedSession) await headedSession.close();
     } finally {
       if (browser) await browser.close();
+      if (session) await session.close();
     }
   }
   // The route guard counts, rather than logs, subresources a DNS filter blocks.

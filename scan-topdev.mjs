@@ -40,7 +40,7 @@
  *   node scan-topdev.mjs --help|-h
  */
 
-import { chromium } from './lib/hardened-chromium.mjs';
+import { ChromeUseSession, createChromeUsePage } from './lib/liveness-chrome-use.mjs';
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { loadYaml } from './lib/yaml-document.mjs';
@@ -59,7 +59,6 @@ import { printScanSummaryHeader } from './lib/scan-summary-marker.mjs';
 import { exitIfEveryTargetFailed } from './lib/scan-exit.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
-import { browserLaunchOptions } from './lib/browser-launch.mjs';
 import { relativeAgeMs } from './lib/relative-age.mjs';
 import { BOT_CHALLENGE_PATTERNS } from './liveness-core.mjs';
 
@@ -557,18 +556,9 @@ export async function main({ argv = [] } = {}) {
   let searchesAttempted = 0;
   let searchesRead = 0;
 
-  const browser = await chromium.launch(browserLaunchOptions(
-    { headless: true },
-    { projectRoot: SCAN_DATA_ROOT, processEnv: BROWSER_PROCESS_ENV },
-  ));
-  // Context and page are created inside the try, so a setup that fails still
-  // reaches the finally that closes the browser: the runner sets
-  // process.exitCode rather than calling process.exit(), and an open browser
-  // would keep the process alive (#7741 review).
-  let context;
+  const session = new ChromeUseSession(`topdev-${process.pid}`, { headed: false });
   try {
-    context = await browser.newContext({ locale: 'vi-VN', timezoneId: 'Asia/Ho_Chi_Minh' });
-    const page = await context.newPage();
+    const page = createChromeUsePage(session);
 
     searches: for (const search of searches) {
       const keyword = search.keyword;
@@ -634,8 +624,7 @@ export async function main({ argv = [] } = {}) {
       }
     }
   } finally {
-    await context?.close();
-    await browser.close();
+    await session.close();
   }
 
   if (!dryRun) {

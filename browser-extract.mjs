@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * browser-extract.mjs — headless Playwright reader for the scan / JD-extraction
+ * browser-extract.mjs — headless chrome-use reader for the scan / JD-extraction
  * path (the opt-in alternative to the browser MCP; see #1449).
  *
  * The token cost of the MCP path is `browser_snapshot` streaming a page's whole
@@ -49,7 +49,8 @@ import { readFileSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { loadYaml } from './lib/yaml-document.mjs';
-import { LIVENESS_CONTEXT_OPTIONS, rejectPrivateOrInvalid } from './liveness-browser.mjs';
+import { rejectPrivateOrInvalid, sleep } from './liveness-browser.mjs';
+import { ChromeUseSession } from './lib/liveness-chrome-use.mjs';
 import { getCareerOpsRoot, getProfilePath } from './path-resolver.mjs';
 import { resolveAtsApi, JD_TEXT_API_ATS } from './liveness-api.mjs';
 import { resolveHimalayasPosting, retrieveHimalayasPosting } from './himalayas-posting.mjs';
@@ -65,7 +66,6 @@ import { extractCandidateOpportunityDetail, extractLocations } from './providers
 import { DEFAULT_USER_AGENT } from './user-agent.mjs';
 import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
-import { browserLaunchOptions } from './lib/browser-launch.mjs';
 import { linkedInCanonicalKey } from './lib/linkedin-url.mjs';
 
 const CAREER_OPS = getCareerOpsRoot();
@@ -1719,43 +1719,24 @@ async function main() {
     }
   }
 
-  let chromium;
+  const session = new ChromeUseSession(`extract-${process.pid}`, { headed: false });
+  const page = {
+    evaluate: (fn) => session.evaluate(`(${fn.toString()})()`),
+  };
   try {
-    ({ chromium } = await import('./lib/hardened-chromium.mjs'));
-  } catch {
-    console.error(JSON.stringify({ error: 'playwright not installed', code: 'no_playwright' }));
-    process.exit(1);
-  }
-
-  let browser;
-  try {
-    browser = await chromium.launch(browserLaunchOptions({ headless: true }));
-    const context = await browser.newContext(LIVENESS_CONTEXT_OPTIONS);
-    // Block every request (main navigation, redirect hop, or subresource) to a
-    // private/loopback/link-local or non-http(s) host. Guarding only the initial
-    // URL isn't enough once we return page CONTENT: a server-side redirect could
-    // otherwise steer the browser at internal infrastructure (SSRF).
-    await context.route('**/*', (route) => {
-      if (rejectPrivateOrInvalid(route.request().url())) return route.abort('blockedbyclient');
-      return route.continue();
-    });
-    const page = await context.newPage();
-    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
-    // The posting's page: the response goto() returned, after any server
-    // redirects. Not page.url(): a script that redirects before
-    // DOMContentLoaded has already moved the page on when goto() resolves.
-    const postingUrl = response?.url() || page.url();
+    const openData = await session.open(url, { timeoutMs: timeout });
+    const postingUrl = openData?.url || url;
     // The posting document's time origin, which every new document resets: so
     // a page that reloads itself onto the same URL still reads as another
     // document. Null when it cannot be read; the URL comparison still applies.
-    const postingTimeOrigin = await page.evaluate(() => performance.timeOrigin).catch(() => null);
-    await page.waitForTimeout(HYDRATION_WAIT_MS); // let SPAs hydrate
+    const postingTimeOrigin = await session.evaluate('performance.timeOrigin').catch(() => null);
+    await sleep(HYDRATION_WAIT_MS); // let SPAs hydrate
 
     // Belt-and-suspenders: never read or emit content from a private final URL.
     const cannotRead = (finalUrl) => {
-      // A navigation the network refused (DNS, reset, timeout, or a request the
-      // route guard aborted) commits Chromium's own error page. That is a
-      // failed navigation, worth another attempt, not an unsupported URL.
+      // A navigation the network refused (DNS, reset, timeout) commits
+      // Chromium's own error page. That is a failed navigation, worth another
+      // attempt, not an unsupported URL.
       if (/^chrome-error:/i.test(finalUrl)) {
         console.error(JSON.stringify({ error: `navigation error: the page navigated to ${finalUrl}, which failed to load`, code: 'navigation_error' }));
         process.exitCode = 1;
@@ -1767,33 +1748,22 @@ async function main() {
       process.exitCode = 1;
       return true;
     };
-    let finalUrl = page.url();
+    let finalUrl = await session.evaluate('location.href').catch(() => postingUrl);
     if (cannotRead(finalUrl)) return;
     let raw;
     try {
       raw = await readDom(page);
     } catch (err) {
       // The page navigated mid-read. Read the page it landed on, once; a second
-      // navigation fails as a navigation_error, as before. evaluate() waits for
-      // the new document's context, and the hydration wait lets it render.
+      // navigation fails as a navigation_error, as before.
       if (!NAVIGATED_DURING_READ_RE.test(String(err?.message))) throw err;
-      await page.waitForTimeout(HYDRATION_WAIT_MS);
-      finalUrl = page.url();
+      await sleep(HYDRATION_WAIT_MS);
+      finalUrl = await session.evaluate('location.href').catch(() => postingUrl);
       if (cannotRead(finalUrl)) return;
       raw = await readDom(page);
     }
-    // The document read, as it reports itself (readDom). It is another
-    // document than the posting's when the page replaced itself: its URL
-    // differs (a client-side redirect, landing mid-read, during the hydration
-    // wait or before goto() resolved), its time origin does (a reload onto the
-    // same URL after that baseline was read), or it is a reload at all, which
-    // goto()'s own navigation never is (a reload before the baseline). A 204
-    // or download never replaces the page, and pushState()/replaceState()
-    // change none of these. Not caught: a same-URL non-reload navigation
-    // (location.href = location.href) before the baseline, which is judged as
-    // the posting's own page. Without the entry, the page is judged as before.
     const readDocument = raw.document;
-    const documentStatus = readDocument?.status || (response?.status() ?? 0);
+    const documentStatus = readDocument?.status || 0;
     const reloaded = typeof postingTimeOrigin === 'number' && typeof readDocument?.timeOrigin === 'number'
       && readDocument.timeOrigin !== postingTimeOrigin;
     const loadedAnotherDocument = Boolean(readDocument?.url)
@@ -1821,10 +1791,15 @@ async function main() {
       }
     }
   } catch (err) {
-    console.error(JSON.stringify({ error: `navigation error: ${String(err.message).split('\n')[0]}`, code: 'navigation_error' }));
-    process.exitCode = 1;
+    if (err?.code === 'ENOENT') {
+      console.error(JSON.stringify({ error: 'chrome-use not installed', code: 'no_chrome_use' }));
+      process.exitCode = 1;
+    } else {
+      console.error(JSON.stringify({ error: `navigation error: ${String(err.message).split('\n')[0]}`, code: 'navigation_error' }));
+      process.exitCode = 1;
+    }
   } finally {
-    if (browser) await browser.close().catch(() => {});
+    await session.close().catch(() => {});
   }
 }
 

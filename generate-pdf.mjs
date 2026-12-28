@@ -2616,9 +2616,91 @@ export async function inlineLocalFonts(html) {
 // Keep the PDF module's existing launch API while delegating the executable
 // choice to the same resolver every other browser-backed feature uses.
 export async function launchChromium(options = {}) {
-  const { chromium } = await import('playwright');
-  const { projectRoot, ...launchOptions } = options;
-  return chromium.launch(browserLaunchOptions(launchOptions, { projectRoot, localContentOnly: true }));
+  const { readFile: readF, unlink, writeFile } = await import('fs/promises');
+  const { tmpdir } = await import('os');
+  const sessionId = `pdf-batch-${process.pid}-${Date.now()}`;
+  let launched = false;
+  let currentUrl = 'about:blank';
+
+  const invokeChrome = async (cmdArgs, timeout = 35000) => {
+    const base = ['--session', sessionId];
+    if (!launched) {
+      base.push('--launch', '--headed', 'false');
+    }
+    base.push('--json', ...cmdArgs);
+    let stdout;
+    try {
+      ({ stdout } = await runChromeUse(base, timeout));
+    } catch (err) {
+      if (!launched) {
+        throw new Error(`browser launch failed: ${err.message}`);
+      }
+      throw err;
+    }
+    launched = true;
+    const trimmed = stdout.trim();
+    if (!trimmed) return {};
+    const lines = trimmed.split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        return JSON.parse(lines[i]);
+      } catch {
+        // ignore non-JSON lines
+      }
+    }
+    return {};
+  };
+
+  const makePage = () => ({
+    async goto(url) {
+      const res = await invokeChrome(['open', url]);
+      currentUrl = res?.data?.url || url;
+      return { status: () => 200, url: () => currentUrl };
+    },
+    setContent(html) {
+      return this.goto(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    },
+    url: () => currentUrl,
+    context: () => ({ close: async () => {} }),
+    route: async () => {},
+    waitForTimeout: (ms) => new Promise((r) => setTimeout(r, ms)),
+    async evaluate(fn, arg) {
+      const expr = `(${fn.toString()})(${arg === undefined ? '' : JSON.stringify(arg)})`;
+      const res = await invokeChrome(['eval', expr]);
+      return res?.data?.result;
+    },
+    async setViewportSize({ width, height }) {
+      await invokeChrome(['set', 'viewport', String(width), String(height)]);
+    },
+    emulateMedia: async () => {},
+    async pdf(opts = {}) {
+      const tmpPdf = resolve(tmpdir(), `career-ops-batch-${process.pid}-${Date.now()}.pdf`);
+      try {
+        await invokeChrome(['pdf', tmpPdf]);
+        const buf = await readF(tmpPdf);
+        if (opts?.path) await writeFile(opts.path, buf);
+        return buf;
+      } finally {
+        await unlink(tmpPdf).catch(() => {});
+      }
+    },
+    close: async () => {},
+  });
+
+  return {
+    async newContext() {
+      const p = makePage();
+      return { newPage: async () => p, route: async () => {}, close: async () => {} };
+    },
+    async newPage() {
+      return makePage();
+    },
+    async close() {
+      if (!launched) return;
+      launched = false;
+      await runChromeUse(['--session', sessionId, 'close'], 10000).catch(() => {});
+    },
+  };
 }
 
 /**
@@ -2650,7 +2732,11 @@ export async function launchChromium(options = {}) {
  */
 function runChromeUse(args, timeout = 35000) {
   return new Promise((resolve, reject) => {
-    const proc = spawn('chrome-use', args, { timeout, stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(process.env.CHROME_USE_BIN || 'chrome-use', args, {
+      timeout,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, AGENT_BROWSER_ALLOW_HEADLESS: '1' },
+    });
     let stdout = '', stderr = '';
     proc.stdout.on('data', (d) => { stdout += d; });
     proc.stderr.on('data', (d) => { stderr += d; });
@@ -2663,15 +2749,24 @@ function runChromeUse(args, timeout = 35000) {
 }
 
 async function renderWithChromeUse(html, outputPath, opts = {}) {
-  const { writeFile, unlink } = await import('fs/promises');
+  const { writeFile, unlink, rename } = await import('fs/promises');
   const outputRoot = opts.workspaceRoot || workspaceRoot;
-  const format = resolvePageFormat(opts.format, { profilePath: resolve(outputRoot, 'config', 'profile.yml') });
+  const maxPages = opts.maxPages ?? 2;
+  const strictPages = opts.strictPages ?? false;
+  assertValidMaxPages(maxPages);
+  if (!isWorkspaceOutputPath(outputPath, outputRoot)) {
+    throw new Error(`Refusing to write the PDF outside the tracker workspace: ${outputPath}`);
+  }
+  mkdirSync(dirname(outputPath), { recursive: true });
+  const format = resolvePageFormat(opts.format, { profilePath: workspaceProfilePath(opts.workspaceRoot), country: opts.country });
   const requestedBaseDir = resolve(opts.baseDir || outputRoot);
-  const baseDir = (requestedBaseDir === outputRoot || requestedBaseDir.startsWith(outputRoot + sep))
-    ? requestedBaseDir
-    : outputRoot;
+  const baseDir = isWorkspaceOutputPath(
+    resolve(requestedBaseDir, '.career-ops-render-anchor'),
+    outputRoot,
+  ) ? requestedBaseDir : resolve(outputRoot);
   const tmpDir = existsSync(resolve(baseDir, 'output')) ? resolve(baseDir, 'output') : baseDir;
   const tmpHtmlPath = resolve(tmpDir, `.cv-tmp-${randomUUID()}.html`);
+  const tmpPdfPath = `${outputPath}.tmp-${randomUUID()}.pdf`;
 
   const formatCss = PAGE_CSS_SIZE[format] || PAGE_CSS_SIZE.a4;
   let styledHtml = html;
@@ -2680,74 +2775,126 @@ async function renderWithChromeUse(html, outputPath, opts = {}) {
   }
   await writeFile(tmpHtmlPath, styledHtml, 'utf-8');
 
+  const sessionId = `pdf-${process.pid}`;
   try {
-    await runChromeUse(['open', `file://${tmpHtmlPath}`, '--launch']);
-    await runChromeUse(['wait', '1500']);
-    await runChromeUse(['pdf', outputPath]);
+    try {
+      await runChromeUse(['--session', sessionId, '--launch', '--headed', 'false', 'open', `file://${tmpHtmlPath}`]);
+      await runChromeUse(['--session', sessionId, 'wait', '1500']);
+      await runChromeUse(['--session', sessionId, 'pdf', tmpPdfPath]);
+    } catch (err) {
+      err.isChromeUseFailure = true;
+      throw err;
+    }
+
+    if (!existsSync(tmpPdfPath)) {
+      const err = new Error('chrome-use failed to produce PDF output');
+      err.isChromeUseFailure = true;
+      throw err;
+    }
+
+    const pdfBuffer = await readFile(tmpPdfPath);
+    let pageCount = 1;
+    try {
+      pageCount = countRenderedPdfPages(pdfBuffer);
+    } catch {
+      try {
+        const info = execFileSync('pdfinfo', [tmpPdfPath], { stdio: ['pipe', 'pipe', 'ignore'] }).toString();
+        pageCount = Number(info.match(/^Pages:\s+(\d+)/m)?.[1] || 1);
+      } catch {
+        pageCount = 1;
+      }
+    }
+
+    const budgetCheck = enforcePageBudget(pageCount, {
+      maxPages,
+      strictPages,
+    });
+    if (budgetCheck && !budgetCheck.ok && budgetCheck.draftPath) {
+      await rename(tmpPdfPath, budgetCheck.draftPath);
+      return { outputPath, pageCount, size: pdfBuffer.length, draftPath: budgetCheck.draftPath };
+    }
+
+    await rename(tmpPdfPath, outputPath);
+
+    console.log(`✅ PDF generated: ${outputPath}`);
+    console.log(`📊 Pages: ${pageCount}`);
+    console.log(`📦 Size: ${(pdfBuffer.length / 1024).toFixed(1)} KB`);
+
+    try {
+      updatePDFManifest(opts.reportNum, outputPath, opts.inputPath, format, opts.artifactKind || 'cv');
+      console.log(`🔗 Manifest: data/pdf-index.tsv updated${opts.reportNum ? ` (report ${opts.reportNum})` : ' (no --report given)'}`);
+    } catch (err) {
+      console.error(`⚠️  Manifest update failed: ${err.message}`);
+    }
+
+    return { outputPath, pageCount, size: pdfBuffer.length };
   } finally {
     await unlink(tmpHtmlPath).catch(() => {});
-    try { await runChromeUse(['close']); } catch { /* ignore */ }
+    await unlink(tmpPdfPath).catch(() => {});
+    try { await runChromeUse(['--session', sessionId, 'close']); } catch { /* ignore */ }
   }
-
-  if (!existsSync(outputPath)) {
-    throw new Error('chrome-use failed to produce PDF output');
-  }
-
-  const pdfBuffer = await readFile(outputPath);
-  let pageCount = 1;
-  try {
-    pageCount = countRenderedPdfPages(pdfBuffer);
-  } catch {
-    try {
-      const info = execFileSync('pdfinfo', [outputPath], { stdio: ['pipe', 'pipe', 'ignore'] }).toString();
-      pageCount = Number(info.match(/^Pages:\s+(\d+)/m)?.[1] || 1);
-    } catch {
-      pageCount = 1;
-    }
-  }
-
-  enforcePageBudget(pageCount, {
-    maxPages: opts.maxPages ?? 2,
-    strictPages: opts.strictPages ?? false,
-  });
-
-  console.log(`✅ PDF generated: ${outputPath}`);
-  console.log(`📊 Pages: ${pageCount}`);
-  console.log(`📦 Size: ${(pdfBuffer.length / 1024).toFixed(1)} KB`);
-
-  try {
-    updatePDFManifest(opts.reportNum, outputPath, opts.inputPath, format, opts.artifactKind || 'cv');
-    console.log(`🔗 Manifest: data/pdf-index.tsv updated${opts.reportNum ? ` (report ${opts.reportNum})` : ' (no --report given)'}`);
-  } catch (err) {
-    console.error(`⚠️  Manifest update failed: ${err.message}`);
-  }
-
-  return { outputPath, pageCount, size: pdfBuffer.length };
 }
 
 export async function renderHtmlToPdf(html, outputPath, opts = {}) {
+  assertValidMaxPages(opts.maxPages ?? 2);
+  if (!opts.launchBrowser
+    && process.env.CAREER_OPS_PDF_SHARED === '1'
+    && process.env.CAREER_OPS_PDF_SERVER_PROCESS !== '1') {
+    try {
+      const { renderViaSharedPdfServer } = await import('./lib/pdf-server.mjs');
+      const result = await renderViaSharedPdfServer(
+        html,
+        outputPath,
+        { ...opts, workspaceRoot: opts.workspaceRoot || workspaceRoot },
+        fileURLToPath(import.meta.url),
+        getCareerOpsRoot(),
+      );
+      enforcePageBudget(result.pageCount, { maxPages: opts.maxPages ?? 2, strictPages: false, kind: resolveArtifactKind(opts.kind, outputPath).kind ?? 'cv' });
+      if (result.draftPath) {
+        console.warn(`⚠️  Overflow draft: ${result.draftPath} (nothing was written to the output path). Trim and rerun to write ${result.outputPath}.`);
+        console.log(`📊 Pages: ${result.pageCount}`);
+        return result;
+      }
+      console.log(`✅ PDF generated: ${result.outputPath}`);
+      console.log(`📊 Pages: ${result.pageCount}`);
+      if (typeof result.pageFill === 'number') console.log(`📐 Page fill: ${Math.round(result.pageFill * 100)}%`);
+      const fillWarning = pageFillWarning(result.pageFill, { pageCount: result.pageCount, kind: resolveArtifactKind(opts.kind, outputPath).kind ?? 'cv' });
+      if (fillWarning) console.warn(fillWarning);
+      console.log(`📦 Size: ${(result.size / 1024).toFixed(1)} KB`);
+      return result;
+    } catch (err) {
+      if (err?.code !== 'PDF_SERVER_UNAVAILABLE') throw err;
+      console.warn(`⚠️  Shared PDF browser unavailable, painting locally: ${err.message}`);
+    }
+  }
+  const launch = typeof opts.launchBrowser === 'function' ? opts.launchBrowser : launchChromium;
+  const browser = await launch({ headless: true, projectRoot: opts.workspaceRoot });
   try {
-    return await renderWithChromeUse(html, outputPath, opts);
-  } catch (browserError) {
-    console.warn(`⚠️  chrome-use PDF failed (${browserError.message}); falling back to pandoc/xelatex...`);
-    return await renderWithPandoc(html, outputPath, opts);
+    return await renderInPage(browser, html, outputPath, opts);
+  } catch (err) {
+    if (typeof opts.launchBrowser !== 'function' && (err?.code === 'ENOENT' || /chrome-use/i.test(err?.message || ''))) {
+      console.warn(`⚠️  chrome-use PDF failed (${err.message}); falling back to pandoc/xelatex...`);
+      return await renderWithPandoc(html, outputPath, opts);
+    }
+    throw err;
+  } finally {
+    await browser?.close().catch(() => {});
   }
 }
 
 async function renderWithPandoc(html, outputPath, opts = {}) {
   const { writeFile, unlink } = await import('fs/promises');
-  const format = opts.format || 'a4';
+  const format = resolvePageFormat(opts.format, { profilePath: workspaceProfilePath(opts.workspaceRoot), country: opts.country });
   const tmpDir = opts.baseDir ? dirname(resolve(opts.baseDir, outputPath)) : dirname(outputPath);
   const tmpHtml = resolve(tmpDir, `.cv-tmp-${randomUUID()}.html`);
   await writeFile(tmpHtml, html, 'utf-8');
   try {
-    const pageSize = format === 'letter' ? 'letter' : 'a4';
     execFileSync('pandoc', [
       tmpHtml,
       '-o', outputPath,
       '--pdf-engine=xelatex',
       '-V', 'geometry:margin=0.6in',
-      '-V', `papersize:${pageSize}`
+      '-V', `papersize:${format}`
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     const pdfBuffer = await readFile(outputPath);
     let pageCount = 1;
@@ -3116,14 +3263,35 @@ async function renderInPage(browser, html, outputPath, opts = {}) {
  */
 export async function renderBatch(entries, opts = {}) {
   const results = [];
-  for (const entry of entries) {
-    try {
-      const r = await renderHtmlToPdf(entry.html, entry.outputPath, { ...opts, ...entry });
-      results.push({ outputPath: entry.outputPath, ok: true, pageCount: r.pageCount, size: r.size });
-    } catch (err) {
-      console.error(`❌ Batch entry failed (${entry.outputPath}): ${err.message}`);
-      results.push({ outputPath: entry.outputPath, ok: false, error: err.message });
+  const launch = typeof opts.launchBrowser === 'function' ? opts.launchBrowser : launchChromium;
+  let browser;
+  try {
+    browser = await launch({ headless: true, projectRoot: opts.workspaceRoot });
+  } catch (err) {
+    for (const entry of entries) {
+      console.error(`❌ Batch entry failed (${entry.outputPath}): browser launch failed: ${err.message}`);
+      results.push({ outputPath: entry.outputPath, ok: false, error: `browser launch failed: ${err.message}` });
     }
+    return results;
+  }
+  try {
+    for (const entry of entries) {
+      try {
+        const r = await renderInPage(browser, entry.html, entry.outputPath, { ...opts, ...entry });
+        results.push({
+          outputPath: entry.outputPath,
+          ok: true,
+          pageCount: r.pageCount,
+          size: r.size,
+          ...(r.draftPath ? { draftPath: r.draftPath } : {}),
+        });
+      } catch (err) {
+        console.error(`❌ Batch entry failed (${entry.outputPath}): ${err.message}`);
+        results.push({ outputPath: entry.outputPath, ok: false, error: err.message });
+      }
+    }
+  } finally {
+    await browser?.close().catch(() => {});
   }
   return results;
 }

@@ -880,38 +880,17 @@ if (isMain) {
       }
 
       if (inputSource.startsWith('http://') || inputSource.startsWith('https://')) {
-        let browser;
+        const { ChromeUseSession, createChromeUsePage } = await import('./lib/liveness-chrome-use.mjs');
+        const session = new ChromeUseSession(`upskill-${process.pid}`, { headed: false });
         try {
           const secureUrl = await validateUrlSecurity(inputSource);
-          const { chromium } = await import('./lib/hardened-chromium.mjs');
-          browser = await chromium.launch(browserLaunchOptions({ headless: true }));
-          const page = await browser.newPage();
-
-          await page.route('**/*', async (route) => {
-            const requestUrl = route.request().url();
-            // data: and blob: never leave the browser.
-            if (/^(?:data|blob):/i.test(requestUrl)) return route.continue();
-            try {
-              await validateUrlSecurity(requestUrl);
-              await route.continue();
-            } catch (err) {
-              // A subresource host that does not exist, or that the user's DNS
-              // filter sinkholes, is a dead tracker, not an attack: drop that
-              // request and keep reading the page.
-              if (route.request().resourceType() !== 'document'
-                && (err?.livenessCode === 'dns_no_addresses' || err?.livenessCode === 'dns_sinkhole')) {
-                return route.abort('blockedbyclient');
-              }
-              console.error(`Security Violation on Redirect: ${err.message}`);
-              await route.abort('blockedbyclient');
-              process.exit(1);
-            }
-          });
-
+          const page = createChromeUsePage(session);
           await page.goto(secureUrl, { waitUntil: 'networkidle', timeout: 30000 });
-          targetText = await page.innerText('body');
+          await page.waitForLoadState('networkidle');
+          await validateUrlSecurity(page.url());
+          targetText = await page.evaluate(() => document.body?.innerText || '');
         } catch (err) {
-          console.warn('Playwright extraction failed or blocked, trying fallback WebFetch...', err.message);
+          console.warn('chrome-use extraction failed or blocked, trying fallback WebFetch...', err.message);
           try {
             const secureUrl = await validateUrlSecurity(inputSource);
             // validateUrlSecurity only vets the initial URL; a redirect could still
@@ -928,7 +907,7 @@ if (isMain) {
             process.exit(1);
           }
         } finally {
-          if (browser) await browser.close();
+          await session.close().catch(() => {});
         }
 
         // Whitespace-collapse + length-cap the fetched page text. Use compactText

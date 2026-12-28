@@ -24,11 +24,13 @@
  * the script errors out rather than silently clobbering a PDF.
  */
 
-import { resolve, dirname, extname } from 'path';
-import { readFile, writeFile, mkdir } from 'fs/promises';
+import { resolve, dirname, extname, join } from 'path';
+import { readFile, writeFile, mkdir, unlink } from 'fs/promises';
 import { existsSync } from 'fs';
+import { tmpdir } from 'os';
 import { isMainModule } from './lib/is-main-module.mjs';
-import { browserLaunchOptions } from './lib/browser-launch.mjs';
+import { ChromeUseSession } from './lib/liveness-chrome-use.mjs';
+import { sleep } from './liveness-browser.mjs';
 import { getCareerOpsRoot } from './path-resolver.mjs';
 import { pathIsInsideCanonical, resolveWorkspaceRootFor } from './tracker-utils.mjs';
 
@@ -169,46 +171,45 @@ export async function convertImageToPdf(inputPath, outputPath, { force = false }
 
   await mkdir(dirname(outputPath), { recursive: true });
 
-  // After argv checks. A static import made --help and a missing path wait
-  // on playwright, and crash when the package was not installed.
-  const { chromium } = await import('playwright');
-  const browser = await chromium.launch(browserLaunchOptions({ headless: true }, { localContentOnly: true }));
+  const session = new ChromeUseSession(`img-to-pdf-${process.pid}`, { headed: false });
+  const tmpPdfPath = join(tmpdir(), `career-ops-img-${process.pid}-${Date.now()}.pdf`);
   try {
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: 'load' });
+    await session.open(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`, { timeoutMs: 30_000 });
 
-    try {
-      await page.waitForFunction(() => {
+    const deadline = Date.now() + 10_000;
+    let dims = null;
+    while (Date.now() < deadline) {
+      dims = await session.evaluate(`(() => {
         const img = document.getElementById('career-ops-img');
-        return !!img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
-      }, undefined, { timeout: 10000 });
-    } catch (err) {
+        if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null;
+        return { width: img.naturalWidth, height: img.naturalHeight };
+      })()`);
+      if (dims) break;
+      await sleep(100);
+    }
+    if (!dims) {
       throw new Error(`Image failed to decode within 10s (unreadable or corrupt file?): ${inputPath}`);
     }
 
-    const { width, height } = await page.evaluate(() => {
-      const img = document.getElementById('career-ops-img');
-      return { width: img.naturalWidth, height: img.naturalHeight };
-    });
-
-    // 96 CSS px per inch is the standard browser/Playwright conversion —
-    // sizing the PDF page to the image's own dimensions means the image
-    // fills the page exactly: no cropping, no blank margins.
+    const { width, height } = dims;
     const widthIn = width / 96;
     const heightIn = height / 96;
 
-    const pdfBuffer = await page.pdf({
-      width: `${widthIn}in`,
-      height: `${heightIn}in`,
-      margin: { top: '0', right: '0', bottom: '0', left: '0' },
-      printBackground: true,
-    });
+    await session.evaluate(`(() => {
+      const style = document.createElement('style');
+      style.textContent = '@page { size: ${widthIn}in ${heightIn}in; margin: 0; } body { margin: 0; }';
+      document.head.appendChild(style);
+    })()`);
+
+    await session.pdf(tmpPdfPath, { timeoutMs: 30_000 });
+    const pdfBuffer = await readFile(tmpPdfPath);
 
     await writeFile(outputPath, pdfBuffer, { flag: force ? 'w' : 'wx' });
 
     return { outputPath, size: pdfBuffer.length, width, height };
   } finally {
-    await browser.close();
+    await session.close().catch(() => {});
+    await unlink(tmpPdfPath).catch(() => {});
   }
 }
 

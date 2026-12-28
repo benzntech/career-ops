@@ -100,8 +100,7 @@ import { KNOWN_ATS_VENDORS } from './ats-vendor.mjs';
 import { loadHistoryAtsSeeds } from './history-ats-seeds.mjs';
 import { classifyUnknownHostSeeds, makeHeadProbe } from './branded-successfactors.mjs';
 import { loadProviders } from './providers/_registry.mjs';
-import { browserLaunchOptions } from './lib/browser-launch.mjs';
-import { playwrightInstallHint } from './lib/playwright-install-hint.mjs';
+import { ChromeUseSession, checkUrlLivenessChromeUse } from './lib/liveness-chrome-use.mjs';
 
 // ── Config ──────────────────────────────────────────────────────────
 
@@ -2016,34 +2015,32 @@ export async function parallelEach(items, limit, fn, onItemDone = null, shouldSt
 // ── Liveness verification (reuses liveness-browser.mjs) ────────────
 
 async function filterLive(offers, statusByOffer = new Map()) {
-  let chromium, checkUrlLiveness, newLivenessPage;
-  try {
-    ({ chromium } = await import('./lib/hardened-chromium.mjs'));
-    ({ checkUrlLiveness, newLivenessPage } = await import('./liveness-browser.mjs'));
-  } catch (err) {
-    throw new Error(
-      `--liveness requires Playwright with Chromium (${playwrightInstallHint()}): ${err.message}`,
-      { cause: err },
-    );
-  }
-  console.error(`\nVerifying liveness of ${offers.length} match(es) with Playwright (sequential)...`);
-  const browser = await chromium.launch(browserLaunchOptions(
-    { headless: true },
-    { projectRoot: SCAN_DATA_ROOT, processEnv: BROWSER_PROCESS_ENV },
-  ));
+  console.error(`\nVerifying liveness of ${offers.length} match(es) with chrome-use (sequential)...`);
+  const session = new ChromeUseSession(`ats-liveness-${process.pid}`, { headed: false });
   const live = [];
   try {
-    const page = await newLivenessPage(browser);
-    // Sequential — project rule: never Playwright in parallel
+    // Sequential — reuse one chrome-use session across the batch
     for (const offer of offers) {
-      const { result, reason } = await checkUrlLiveness(page, offer.url);
+      let result, reason;
+      try {
+        ({ result, reason } = await checkUrlLivenessChromeUse(session, offer.url));
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          throw new Error(
+            `--liveness requires chrome-use (https://github.com/leeguooooo/chrome-use): ${err.message}`,
+            { cause: err },
+          );
+        }
+        result = 'uncertain';
+        reason = err?.message || 'chrome-use failed';
+      }
       statusByOffer.set(offer, result);
       const icon = result === 'active' ? '✅' : result === 'expired' ? '❌' : '⚠️';
       console.error(`  ${icon} ${result.padEnd(9)} ${offer.company} | ${offer.title}${result === 'expired' ? ` (${reason})` : ''}`);
       if (result !== 'expired') live.push(offer); // keep 'uncertain' — transient errors retry next scan
     }
   } finally {
-    await browser.close();
+    await session.close();
   }
   console.error(`  → ${live.length}/${offers.length} passed liveness`);
   return live;

@@ -15,7 +15,7 @@
 import { readFileSync, existsSync, readdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { chromium } from './lib/hardened-chromium.mjs';
+import { ChromeUseSession, createChromeUsePage } from './lib/liveness-chrome-use.mjs';
 import { execFileSync, execFile } from 'child_process';
 import { promisify } from 'util';
 import { rejectPrivateOrInvalid, checkUrlLiveness, LIVENESS_CONTEXT_OPTIONS } from './liveness-browser.mjs';
@@ -651,11 +651,16 @@ async function main() {
     return;
   }
   console.log(`Found ${pendingIndices.length} pending offers.`);
-  const browser = await chromium.launch(browserLaunchOptions(
-    { headless: true },
-    { projectRoot: DATA_ROOT, processEnv: BROWSER_PROCESS_ENV },
-  ));
-  
+  const session = new ChromeUseSession(`gemini-batch-${process.pid}`, { headed: false });
+  const browser = {
+    newPage: async () => ({
+      ...createChromeUsePage(session),
+      route: async () => {},
+      close: async () => {},
+    }),
+    close: () => session.close(),
+  };
+
   const results = await processPipelineBatch(pendingIndices, CONCURRENCY, (lineIdx, runIdx) => {
     return processOffer(browser, pipelineLines[lineIdx], runIdx);
   });

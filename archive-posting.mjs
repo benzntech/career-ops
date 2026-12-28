@@ -3,7 +3,7 @@
  * archive-posting.mjs — Save a live job posting as PDF before it disappears.
  *
  * Job postings vanish after they're filled, reposted, or companies reorganise.
- * This captures the fully-rendered page via Playwright so you always have the
+ * This captures the fully-rendered page via chrome-use so you always have the
  * original requirements for interview prep and salary negotiation evidence.
  *
  * Usage:
@@ -24,19 +24,21 @@
  */
 
 import { open, unlink, readFile } from 'fs/promises';
+import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { getCareerOpsRoot } from './path-resolver.mjs';
 import { captureSlug, reportPrefix } from './jd-capture.mjs';
-import { rejectPrivateOrInvalid, validateUrlSecurity } from './liveness-browser.mjs';
+import { tmpdir } from 'os';
+import { rejectPrivateOrInvalid, sleep, validateUrlSecurity } from './liveness-browser.mjs';
+import { ChromeUseSession } from './lib/liveness-chrome-use.mjs';
 import { cloudflareInterstitial } from './liveness-core.mjs';
 import { validateFlags } from './lib/cli-flags.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { localToday } from './lib/local-today.mjs';
 import { detectNonContentMarker, MIN_ARCHIVE_CHARS } from './check-jd-archive.mjs';
-import { browserLaunchOptions } from './lib/browser-launch.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const DATA_ROOT = getCareerOpsRoot();
@@ -57,49 +59,65 @@ const VALUE_FLAGS = ['--company', '--role', '--report'];
 // nearby.
 const NON_CONTENT_PAGE_MAX_CHARS = 600;
 
-export async function postingPdfText(bytes, { expectedText = '', title = '', company = '', expectedRole = '' } = {}) {
-  const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  const task = getDocument({ data: new Uint8Array(bytes), useSystemFonts: true, isEvalSupported: false, verbosity: 0 });
+async function extractPdfPages(bytes) {
   try {
-    const pdf = await task.promise;
-    if (pdf.numPages > 50) throw new Error('refusing to archive: PDF exceeds 50 pages');
-    let text = '';
-    const pageTexts = [];
-    for (let i = 1; i <= pdf.numPages; i++) {
-      const page = await pdf.getPage(i);
-      const content = await page.getTextContent();
-      const pageText = content.items.map(item => 'str' in item ? item.str : '').join(' ');
-      pageTexts.push(pageText);
-      text += pageText + '\n';
-      page.cleanup();
-      if (text.length > 300000) throw new Error('refusing to archive: PDF text exceeds the posting limit');
-    }
-    if (text.trim().length < MIN_ARCHIVE_CHARS) throw new Error('refusing to archive: PDF has insufficient readable posting text');
-    const marker = pageTexts.map(pageText => pageText.trim().length <= NON_CONTENT_PAGE_MAX_CHARS ? detectNonContentMarker(pageText) : null).find(Boolean) ?? null;
-    if (marker) throw new Error(`refusing to archive: PDF ${marker.reason}`);
-    const normalize = value => value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-    const extracted = normalize(text);
-    const rendered = normalize(expectedText);
-    const wantedRole = normalize(expectedRole);
-    if (wantedRole && !extracted.includes(wantedRole)) {
-      throw new Error('refusing to archive: PDF lost the expected job title');
-    }
-    for (const value of [title, company]) {
-      const wanted = normalize(value);
-      if (wanted && rendered.includes(wanted) && !extracted.includes(wanted)) {
-        throw new Error('refusing to archive: PDF lost the rendered job title or employer');
+    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const task = getDocument({ data: new Uint8Array(bytes), useSystemFonts: true, isEvalSupported: false, verbosity: 0 });
+    try {
+      const pdf = await task.promise;
+      if (pdf.numPages > 50) throw new Error('refusing to archive: PDF exceeds 50 pages');
+      const pageTexts = [];
+      let total = 0;
+      for (let i = 1; i <= pdf.numPages; i++) {
+        const page = await pdf.getPage(i);
+        const content = await page.getTextContent();
+        const pageText = content.items.map(item => 'str' in item ? item.str : '').join(' ');
+        pageTexts.push(pageText);
+        total += pageText.length + 1;
+        page.cleanup();
+        if (total > 300000) throw new Error('refusing to archive: PDF text exceeds the posting limit');
       }
+      return pageTexts;
+    } finally {
+      await task.destroy();
     }
-    const unique = [...new Set(expectedText.toLowerCase().match(/\p{L}{5,}/gu) ?? [])];
-    const stride = Math.max(1, unique.length / 150);
-    const expected = Array.from({ length: Math.min(150, unique.length) }, (_, i) => unique[Math.floor(i * stride)]);
-    if (expected.length && expected.filter(word => extracted.includes(normalize(word))).length / expected.length < 0.8) {
-      throw new Error('refusing to archive: PDF lost the rendered posting description');
-    }
-    return text.trim();
-  } finally {
-    await task.destroy();
+  } catch (err) {
+    if (err?.code !== 'ERR_MODULE_NOT_FOUND') throw err;
+    const raw = execFileSync('pdftotext', ['-', '-'], { input: Buffer.from(bytes), maxBuffer: 5 * 1024 * 1024 }).toString('utf8');
+    const pages = raw.split('\f');
+    if (pages.length > 1 && pages[pages.length - 1] === '') pages.pop();
+    if (pages.length > 50) throw new Error('refusing to archive: PDF exceeds 50 pages');
+    if (raw.length > 300000) throw new Error('refusing to archive: PDF text exceeds the posting limit');
+    return pages;
   }
+}
+
+export async function postingPdfText(bytes, { expectedText = '', title = '', company = '', expectedRole = '' } = {}) {
+  const pageTexts = await extractPdfPages(bytes);
+  const text = pageTexts.join('\n') + (pageTexts.length ? '\n' : '');
+  if (text.trim().length < MIN_ARCHIVE_CHARS) throw new Error('refusing to archive: PDF has insufficient readable posting text');
+  const marker = pageTexts.map(pageText => pageText.trim().length <= NON_CONTENT_PAGE_MAX_CHARS ? detectNonContentMarker(pageText) : null).find(Boolean) ?? null;
+  if (marker) throw new Error(`refusing to archive: PDF ${marker.reason}`);
+  const normalize = value => value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const extracted = normalize(text);
+  const rendered = normalize(expectedText);
+  const wantedRole = normalize(expectedRole);
+  if (wantedRole && !extracted.includes(wantedRole)) {
+    throw new Error('refusing to archive: PDF lost the expected job title');
+  }
+  for (const value of [title, company]) {
+    const wanted = normalize(value);
+    if (wanted && rendered.includes(wanted) && !extracted.includes(wanted)) {
+      throw new Error('refusing to archive: PDF lost the rendered job title or employer');
+    }
+  }
+  const unique = [...new Set(expectedText.toLowerCase().match(/\p{L}{5,}/gu) ?? [])];
+  const stride = Math.max(1, unique.length / 150);
+  const expected = Array.from({ length: Math.min(150, unique.length) }, (_, i) => unique[Math.floor(i * stride)]);
+  if (expected.length && expected.filter(word => extracted.includes(normalize(word))).length / expected.length < 0.8) {
+    throw new Error('refusing to archive: PDF lost the rendered posting description');
+  }
+  return text.trim();
 }
 
 // A Cloudflare interstitial is recognised by its title instead
@@ -427,46 +445,90 @@ async function readWorkdayPosting(url, fetchJd) {
   }
 }
 
-export async function archiveUrl(browser, url, { company: companyHint, role: roleHint, fetchJd } = {}) {
+export async function archiveUrl(browserOrSession, url, { company: companyHint, role: roleHint, fetchJd } = {}) {
   console.log(`\n🔗  ${url}`);
 
   // Refuse before launching any navigation, so an obviously-internal target
-  // never reaches Playwright at all.
+  // never reaches the browser at all.
   const preGuard = rejectPrivateOrInvalid(url);
   if (preGuard) {
     throw new Error(`refusing to archive restricted destination: ${preGuard.reason}`);
   }
 
-  const context = await browser.newContext();
-  await installEgressGuard(context);
-  const page = await context.newPage();
+  const useLegacyBrowser = typeof browserOrSession?.newContext === 'function';
+  let context = null;
+  let page = null;
+  let ownSession = null;
+  const session = useLegacyBrowser
+    ? null
+    : (browserOrSession || (ownSession = new ChromeUseSession(`archive-${process.pid}-${Date.now()}`, { headed: false })));
+
+  if (useLegacyBrowser) {
+    context = await browserOrSession.newContext();
+    await installEgressGuard(context);
+    page = await context.newPage();
+  }
+
+  const tmpPdfPath = useLegacyBrowser
+    ? null
+    : join(tmpdir(), `career-ops-archive-${process.pid}-${Date.now()}.pdf`);
 
   try {
     const posting = await readWorkdayPosting(url, fetchJd);
     let httpStatus, pageTitle, h1Text, bodyText;
-    if (posting) {
+    if (useLegacyBrowser) {
+      if (posting) {
+        httpStatus = 200;
+        pageTitle = posting.title;
+        h1Text = posting.title;
+        bodyText = `${posting.title}\n\n${posting.text}`;
+        await page.setContent(`<!doctype html><meta charset="utf-8"><title>${escapeHtml(posting.title)}</title><h1>${escapeHtml(posting.title)}</h1><div style="white-space:pre-wrap">${escapeHtml(posting.text)}</div>`);
+      } else {
+        const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        httpStatus = response?.status() ?? 0;
+
+        // Re-check where we actually landed (defence-in-depth after the route guard).
+        const postGuard = rejectPrivateOrInvalid(page.url());
+        if (postGuard) {
+          throw new Error(`refusing to archive restricted destination after redirect: ${postGuard.reason}`);
+        }
+
+        // Give SPAs (Ashby, Lever, Workday) time to hydrate
+        await page.waitForTimeout(2000);
+
+        pageTitle = await page.title();
+        h1Text = await page.$eval('h1', el => el.innerText.trim()).catch(() => '');
+        // Fail closed: a rejected evaluate() means the content is unknown, not empty.
+        bodyText = await page.evaluate(() => document.body?.innerText ?? '');
+      }
+    } else if (posting) {
       httpStatus = 200;
       pageTitle = posting.title;
       h1Text = posting.title;
       bodyText = `${posting.title}\n\n${posting.text}`;
-      await page.setContent(`<!doctype html><meta charset="utf-8"><title>${escapeHtml(posting.title)}</title><h1>${escapeHtml(posting.title)}</h1><div style="white-space:pre-wrap">${escapeHtml(posting.text)}</div>`);
+      const html = `<!doctype html><meta charset="utf-8"><title>${escapeHtml(posting.title)}</title><h1>${escapeHtml(posting.title)}</h1><div style="white-space:pre-wrap">${escapeHtml(posting.text)}</div>`;
+      await session.open(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
     } else {
-      const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      httpStatus = response?.status() ?? 0;
-
-      // Re-check where we actually landed (defence-in-depth after the route guard).
-      const postGuard = rejectPrivateOrInvalid(page.url());
+      await session.open(url, { timeoutMs: 30_000 });
+      const landedUrl = await session.evaluate('location.href').catch(() => url);
+      const postGuard = rejectPrivateOrInvalid(landedUrl);
       if (postGuard) {
         throw new Error(`refusing to archive restricted destination after redirect: ${postGuard.reason}`);
       }
-
-      // Give SPAs (Ashby, Lever, Workday) time to hydrate
-      await page.waitForTimeout(2000);
-
-      pageTitle = await page.title();
-      h1Text = await page.$eval('h1', el => el.innerText.trim()).catch(() => '');
-      // Fail closed: a rejected evaluate() means the content is unknown, not empty.
-      bodyText = await page.evaluate(() => document.body?.innerText ?? '');
+      await sleep(2000);
+      const snapshot = await session.evaluate(`(() => {
+        const nav = performance.getEntriesByType('navigation')[0];
+        return {
+          httpStatus: (nav && typeof nav.responseStatus === 'number') ? nav.responseStatus : 0,
+          pageTitle: document.title || '',
+          h1Text: (document.querySelector('h1')?.innerText || '').trim(),
+          bodyText: document.body?.innerText ?? '',
+        };
+      })()`);
+      httpStatus = snapshot?.httpStatus ?? 0;
+      pageTitle = snapshot?.pageTitle ?? '';
+      h1Text = snapshot?.h1Text ?? '';
+      bodyText = snapshot?.bodyText ?? '';
     }
     const urlCompany = extractCompanyFromUrl(url);
     if (!bodyText.trim()) {
@@ -511,13 +573,30 @@ export async function archiveUrl(browser, url, { company: companyHint, role: rol
 
     mkdirSync(JDS_DIR, { recursive: true });
 
-    await page.emulateMedia({ media: 'screen' });
-    const pdfBuffer = await page.pdf({
-      format: 'a4',
-      printBackground: true,
-      margin: { top: '0.5in', right: '0.5in', bottom: '0.5in', left: '0.5in' },
-      preferCSSPageSize: false,
-    });
+    let pdfBuffer;
+    if (useLegacyBrowser) {
+      await page.emulateMedia({ media: 'screen' });
+      pdfBuffer = await page.pdf({
+        format: 'a4',
+        printBackground: true,
+        margin: { top: '0.5in', right: '0.5in', bottom: '0.5in', left: '0.5in' },
+        preferCSSPageSize: false,
+      });
+    } else {
+      await session.evaluate(`(() => {
+        for (const sheet of document.styleSheets) {
+          try {
+            for (const rule of sheet.cssRules) {
+              if (rule.type === CSSRule.MEDIA_RULE && /\\bprint\\b/i.test(rule.conditionText || '')) {
+                rule.media.mediaText = 'not all';
+              }
+            }
+          } catch { /* cross-origin stylesheet */ }
+        }
+      })()`).catch(() => {});
+      await session.pdf(tmpPdfPath, { timeoutMs: 30_000 });
+      pdfBuffer = await readFile(tmpPdfPath);
+    }
     await postingPdfText(pdfBuffer, { expectedText: bodyText, title: h1Text || detected.role || '', company: detected.company || company, expectedRole });
 
     const baseFilename = captureFilename(company, role, url);
@@ -554,7 +633,9 @@ export async function archiveUrl(browser, url, { company: companyHint, role: rol
     return { filename, reference, url, size: pdfBuffer.length };
 
   } finally {
-    await context.close();
+    if (context) await context.close();
+    if (ownSession) await ownSession.close();
+    if (tmpPdfPath) await unlink(tmpPdfPath).catch(() => {});
   }
 }
 
@@ -597,16 +678,12 @@ async function main() {
       results.push({ url, filename, reference, skipped: true });
     }
   } else {
-    // Sequential — project convention: never Playwright in parallel.
-    // Loaded here, after --help / --dry-run / a missing pipeline have already
-    // returned. A static import made those paths wait on the browser package
-    // and crash when it was not installed.
-    const { chromium } = await import('./lib/hardened-chromium.mjs');
-    const browser = await chromium.launch(browserLaunchOptions({ headless: true }));
+    // Sequential — reuse one chrome-use session across the batch.
+    const session = new ChromeUseSession(`archive-${process.pid}`, { headed: false });
     try {
       for (const { url, company, role } of targets) {
         try {
-          const result = await archiveUrl(browser, url, { company, role });
+          const result = await archiveUrl(session, url, { company, role });
           results.push(result);
         } catch (err) {
           console.error(`   ❌  Failed: ${err.message.split('\n')[0]}`);
@@ -615,7 +692,7 @@ async function main() {
         }
       }
     } finally {
-      await browser.close();
+      await session.close();
     }
   }
 

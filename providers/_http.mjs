@@ -128,11 +128,13 @@ async function proxyFor(url) {
     // session to the target, inside the CONNECT tunnel, is built from
     // `requestTls`. Without it, a request to an isBrowserLikeTlsHost() host
     // behind a proxy sends Node's default ClientHello and Cloudflare
-    // challenges it (#9414). preferH2 makes undici offer ALPN h2 first, the
-    // order BROWSER_LIKE_TLS uses.
+    // challenges it (#9414). allowH2 makes the tunnel offer h2 at all: undici
+    // hardcodes the tunnel's ALPN list after spreading requestTls, so the
+    // browser-like h2-first order does not survive the tunnel (undici offers
+    // ['http/1.1', 'h2']).
     browserLikeProxyAgent = new EnvHttpProxyAgent({
       httpProxy, httpsProxy, noProxy, proxyTunnel: true, connect: directConnect,
-      requestTls: { ...BROWSER_LIKE_TLS, preferH2: true },
+      requestTls: { ...BROWSER_LIKE_TLS, allowH2: true },
     });
     proxySignature = signature;
   }

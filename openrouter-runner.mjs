@@ -53,7 +53,7 @@ import { installPiiInterceptor } from './lib/pii-interceptor.mjs';
 import { assertLlmRequestAllowed } from './lib/llm-outbound.mjs';
 import { guardPosting, withIntegrityLine } from './posting-guard.mjs';
 import { APPLY_MIN } from './lib/score-action.mjs';
-import { browserLaunchOptions } from './lib/browser-launch.mjs';
+import { ChromeUseSession, createChromeUsePage } from './lib/liveness-chrome-use.mjs';
 import { rejectPrivateOrInvalid, validateUrlSecurity } from './liveness-browser.mjs';
 import { fetchResponse } from './providers/_http.mjs';
 import { cutText } from './lib/cut-text.mjs';
@@ -910,36 +910,24 @@ export async function fetchJobPage(url, { fetchApi = fetchJdViaKnownApi } = {}) 
 
 ${text}` : text, JD_TEXT_CAP);
   }
-  let chromium;
-  if (!process.env.CAREER_OPS_NO_PLAYWRIGHT) {
-    try {
-      ({ chromium } = await import('./lib/hardened-chromium.mjs'));
-    } catch {
-      console.warn('[fetch] Playwright unavailable — falling back to plain fetch.');
-    }
-  }
-
-  if (chromium) {
-    let browser;
+  if (!process.env.CAREER_OPS_NO_PLAYWRIGHT && !process.env.CAREER_OPS_NO_BROWSER) {
+    const session = new ChromeUseSession(`openrouter-${process.pid}`, { headed: false });
     let unreadable = null;
     try {
-      browser = await chromium.launch(browserLaunchOptions(
-        { headless: true },
-        { projectRoot: DATA_ROOT, processEnv: BROWSER_PROCESS_ENV },
-      ));
-      const page = await browser.newPage();
+      const page = createChromeUsePage(session);
       const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-      await waitForJobText(page, { status: response?.status() ?? 0, url }); // wait for SPA render
+      const status = response?.status() ?? 0;
+      await waitForJobText(page, { status, url }); // wait for SPA render
       const text = await page.evaluate((selector) => {
         document.querySelectorAll(selector).forEach(el => el.remove());
         return (document.body?.innerText || document.body?.textContent || '').replace(/\s+/g, ' ').trim();
       }, NON_CONTENT_SELECTOR);
-      unreadable = unreadableJobPage({ status: response?.status() ?? 0, requestedUrl: url, finalUrl: page.url(), text });
+      unreadable = unreadableJobPage({ status, requestedUrl: url, finalUrl: page.url(), text });
       if (!unreadable) return cutText(text, JD_TEXT_CAP);
     } catch (e) {
-      console.warn(`[fetch] Playwright error: ${e.message} — falling back to plain fetch.`);
+      console.warn(`[fetch] chrome-use error: ${e.message} — falling back to plain fetch.`);
     } finally {
-      if (browser) await browser.close().catch(() => {});
+      await session.close().catch(() => {});
     }
     // The browser read the page; a plain fetch would only see less of it.
     if (unreadable) throw new Error(`No job description to evaluate at ${url} (${unreadable})`);

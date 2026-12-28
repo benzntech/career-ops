@@ -65,7 +65,7 @@
  *   node scan-dayforce.mjs --tenant gnghcm   # scan a single configured tenant
  */
 
-import { chromium } from './lib/hardened-chromium.mjs';
+import { ChromeUseSession, createChromeUsePage } from './lib/liveness-chrome-use.mjs';
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { loadYaml } from './lib/yaml-document.mjs';
@@ -98,7 +98,6 @@ import { htmlToText } from './providers/_html-to-text.mjs';
 import { decodeEntities } from './providers/_html-entities.mjs';
 import { BOT_CHALLENGE_PATTERNS } from './liveness-core.mjs';
 import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
-import { browserLaunchOptions } from './lib/browser-launch.mjs';
 import { printScanSummaryHeader } from './lib/scan-summary-marker.mjs';
 import { exitIfEveryTargetFailed } from './lib/scan-exit.mjs';
 
@@ -663,10 +662,7 @@ export async function scanBoard(page, boardCfg, filters = {}, { debug = false } 
  */
 export async function scanBoardWithRetry(boardCfg, filters, {
   debug = false,
-  launch = () => chromium.launch(browserLaunchOptions(
-    { headless: true },
-    { projectRoot: SCAN_DATA_ROOT, processEnv: BROWSER_PROCESS_ENV },
-  )),
+  launch = null,
   retryDelayMs = RETRY_DELAY_MS,
 } = {}) {
   let lastError = null;
@@ -675,10 +671,17 @@ export async function scanBoardWithRetry(boardCfg, filters, {
     // for this board like any other error, instead of aborting the whole scan.
     let browser = null;
     let context = null;
+    let session = null;
     try {
-      browser = await launch();
-      context = await browser.newContext();
-      const page = await context.newPage();
+      let page;
+      if (launch) {
+        browser = await launch();
+        context = await browser.newContext();
+        page = await context.newPage();
+      } else {
+        session = new ChromeUseSession(`dayforce-${process.pid}-${attempt}`, { headed: false });
+        page = createChromeUsePage(session);
+      }
       return { result: await scanBoard(page, boardCfg, filters, { debug }), error: null };
     } catch (err) {
       lastError = err;
@@ -690,6 +693,7 @@ export async function scanBoardWithRetry(boardCfg, filters, {
       // Close only what was opened; a failing close must not hide the real error.
       await context?.close().catch(() => {});
       await browser?.close().catch(() => {});
+      await session?.close().catch(() => {});
     }
   }
   return { result: null, error: lastError };

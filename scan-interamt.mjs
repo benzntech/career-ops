@@ -18,7 +18,7 @@
  *   node scan-interamt.mjs --debug          # save a screenshot and the page HTML to output/
  */
 
-import { chromium } from './lib/hardened-chromium.mjs';
+import { ChromeUseSession, createChromeUsePage } from './lib/liveness-chrome-use.mjs';
 import { readFileSync, existsSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { loadYaml } from './lib/yaml-document.mjs';
@@ -381,18 +381,9 @@ async function main() {
   // blacklist, location or date skip that is meant to be revisited later.
   const handledThisRun = new Set();
 
-  const browser = await chromium.launch(browserLaunchOptions(
-    { headless: true },
-    { projectRoot: SCAN_DATA_ROOT, processEnv: BROWSER_PROCESS_ENV },
-  ));
-  // Context and page are created inside the try, so a setup that fails still
-  // reaches the finally that closes the browser: the runner sets
-  // process.exitCode rather than calling process.exit(), and an open browser
-  // would keep the process alive (#7741 review).
-  let context;
+  const session = new ChromeUseSession(`interamt-${process.pid}`, { headed: false });
   try {
-    context = await browser.newContext({ locale: 'de-DE', timezoneId: 'Europe/Berlin' });
-    const page = await context.newPage();
+    const page = createChromeUsePage(session);
 
     for (let i = 0; i < keywords.length; i++) {
       const kw = keywords[i];
@@ -453,8 +444,7 @@ async function main() {
       }
     }
   } finally {
-    await context?.close();
-    await browser.close();
+    await session.close();
   }
 
   // Writes now happen per-keyword inside the loop above, not here — each

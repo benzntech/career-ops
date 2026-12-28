@@ -92,6 +92,7 @@ If `$mode` is `help`, `menu`, or `all`, or the user asks for "all commands" or "
 | `capture` | `capture` |
 | `apply` | `apply` |
 | `scan` | `scan` |
+| `scan-auth` | `scan-auth` |
 | `discover` | `discover` |
 | `triage` | `triage` |
 | `batch` | `batch` |
@@ -226,6 +227,7 @@ Available commands:
   /career-ops apply     → Live application assistant (Playwright from this checkout, does not submit)
   /career-ops scan      → Scan portals and discover new offers
   /career-ops discover  → Resolve a company list to scannable ATS boards + append to portals.yml (zero-token)
+  /career-ops scan-auth → Scan login-walled portals (LinkedIn, Naukri, …) via a persistent browser session (run `node scan-auth.mjs --login <portal>` first). Fork-local
   /career-ops capture   → Record a posting in the inbox, no evaluation (URL + optional JD text)
   /career-ops triage    → Fast first-pass go/no-go score from modes/_brief.md (writes no files)
   /career-ops batch     → Batch processing with parallel workers
@@ -259,7 +261,7 @@ Resolve `language.modes_dir` before applying the path shorthand below. With no s
 
 Read the resolved shared context (default `modes/_shared.md`) + `modes/_profile.md` (if exists) + `modes/_custom.md` (if exists) + the resolved selected mode file (default `modes/{mode}.md`). For an A-F evaluation, that selected file is the primary directory's evaluation mode; do not also load an evaluation file from a secondary directory.
 
-Applies to: `auto-pipeline`, `oferta`, `ofertas`, `pdf`, `text`, `contacto`, `gambit`, `apply`, `pipeline`, `scan`, `batch`
+Applies to: `auto-pipeline`, `oferta`, `ofertas`, `pdf`, `text`, `contacto`, `gambit`, `apply`, `pipeline`, `scan`, `scan-auth`, `batch`
 
 Run `gambit` here, in the interactive session, never in a worker, even though its research is heavy: its Step 3 checkpoint shows the candidate the role theses and waits for their choice before any document is generated, and a worker cannot ask the candidate anything.
 
@@ -296,3 +298,29 @@ Agent(
 For `scan` and `pipeline`, put the `found` and `remaining` definitions from **Session Title** in the worker prompt, since the worker reads the mode file and not this router. Ask the worker to return both counts alongside its result. A `scan` worker also returns the URLs of the postings still counted, and a `pipeline` worker, when one posting remains, also returns its role, employer and whether it was evaluated or is on hold. Give a `pipeline` worker that follows a scan the scan's `found` and the URLs it counted, so the counter keeps one denominator and moves only when one of those postings is removed. The interactive parent renames from those values; the worker never renames anything itself.
 
 Execute the instructions from the loaded mode file.
+
+---
+
+## Agent Execution (GSD-style Multi-Runtime Routing)
+
+**Use `router.mjs`** for all subagent dispatches — never hardcode CLI commands:
+
+```bash
+node router.mjs build --mode=<mode> --task="<task>" --context="<files>" [--budget=<profile>]
+```
+
+This detects available CLIs, matches mode requirements to capability matrix, and outputs the right command.
+
+Run detection first to confirm what's available:
+```bash
+node router.mjs detect
+```
+
+| Budget | Priority |
+|--------|----------|
+| quality | sessions_spawn → openclaw_sessions → claude_code → opencode → kilo → gemini_cli |
+| balanced | claude_code → sessions_spawn → opencode → openclaw_sessions → kilo → gemini_cli |
+| budget | gemini_cli → kilo → opencode → claude_code → sessions_spawn → openclaw_sessions |
+
+Read `modes/_cli-registry.md` for the full capability matrix and mode requirements.
+

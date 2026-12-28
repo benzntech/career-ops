@@ -14,19 +14,25 @@ import { pathToFileURL } from 'url';
 
 console.log('\nbrowser-extract.mjs — readDom() reads the document title as well as the <h1>');
 
-let browser;
+let session;
 try {
   const { readDom, challengeFailure } = await import(pathToFileURL(join(ROOT, 'browser-extract.mjs')).href);
-  const { chromium } = await import('playwright');
+  const { ChromeUseSession } = await import(pathToFileURL(join(ROOT, 'lib', 'liveness-chrome-use.mjs')).href);
+  session = new ChromeUseSession(`test-page-title-${process.pid}`, { headed: false });
+  const page = {
+    evaluate: (fn) => session.evaluate(`(${fn.toString()})()`),
+  };
+  let canLaunch = true;
   try {
-    browser = await chromium.launch({ headless: true });
+    await session.open('about:blank');
   } catch (e) {
-    toolUnavailable('browser', `readDom page-title test skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);
+    canLaunch = false;
+    toolUnavailable('browser', `readDom page-title test skipped: chrome-use cannot launch (${e.message.split('\n')[0]})`);
   }
-  if (browser) {
-    const page = await browser.newPage();
+  if (canLaunch) {
     const body = 'Please wait while we check that your browser can reach careers.example.com securely. '.repeat(4);
-    await page.setContent(`<html><head><title>Just a moment...</title></head><body><h1>Humans only</h1><main><p>${body}</p></main></body></html>`);
+    const html = `<html><head><title>Just a moment...</title></head><body><h1>Humans only</h1><main><p>${body}</p></main></body></html>`;
+    await session.open(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
     const raw = await readDom(page);
     if (raw.title === 'Humans only' && raw.pageTitle === 'Just a moment...') {
       pass('readDom() keeps the <h1> as title and reports the document title as pageTitle');
@@ -40,5 +46,5 @@ try {
 } catch (e) {
   fail(`browser-extract page-title test crashed: ${e.message}`);
 } finally {
-  if (browser) await browser.close();
+  if (session) await session.close();
 }

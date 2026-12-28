@@ -14,20 +14,25 @@ const JD = 'Example Corp is hiring a Platform Engineer to build and run the inte
   + 'You will own the deployment pipeline, write tooling in TypeScript and Go, and partner with product teams '
   + 'on reliability. Requirements: five years of backend experience and comfort with on-call.';
 
-let browser;
+let session;
 try {
   const { readDom } = await import(pathToFileURL(join(ROOT, 'browser-extract.mjs')).href);
-  const { chromium } = await import('playwright');
+  const { ChromeUseSession } = await import(pathToFileURL(join(ROOT, 'lib', 'liveness-chrome-use.mjs')).href);
+  session = new ChromeUseSession(`test-content-root-${process.pid}`, { headed: false });
+  const page = {
+    evaluate: (fn) => session.evaluate(`(${fn.toString()})()`),
+  };
+  let canLaunch = true;
   try {
-    browser = await chromium.launch({ headless: true });
+    await session.open('about:blank');
   } catch (e) {
-    toolUnavailable('browser', `readDom content-root tests skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);
+    canLaunch = false;
+    toolUnavailable('browser', `readDom content-root tests skipped: chrome-use cannot launch (${e.message.split('\n')[0]})`);
   }
 
-  if (browser) {
-    const page = await browser.newPage();
+  if (canLaunch) {
     const read = async (html) => {
-      await page.setContent(html);
+      await session.open(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
       return readDom(page);
     };
 
@@ -118,5 +123,5 @@ try {
 } catch (e) {
   fail(`readDom content-root tests crashed: ${e.message}`);
 } finally {
-  await browser?.close();
+  await session?.close();
 }

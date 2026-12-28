@@ -6,17 +6,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listTemplates, resolveTemplate, validateTemplate, DEFAULT_TEMPLATES_DIR } from '../cv-templates.mjs';
-import { chromium } from 'playwright';
+import { launchChromium } from '../generate-pdf.mjs';
 import { toolRequired } from './required-tools.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const TEMPLATE = join(ROOT, 'templates', 'cv-template.zh-minimal.html');
 const HAS_PDFTOTEXT = spawnSync('pdftotext', ['-v'], { stdio: 'ignore' }).status === 0;
-// Probe the launch the extraction test makes: chromium.executablePath() names the
-// headed binary, while a headless launch may use chrome-headless-shell instead.
-// Where the browser is required (`test-all.mjs --needs browser`) nothing skips:
-// a missing Chromium or pdftotext fails the test that needs it.
-const CAN_EXTRACT_PDF = HAS_PDFTOTEXT && await chromium.launch({ headless: true })
+const CAN_EXTRACT_PDF = HAS_PDFTOTEXT && await launchChromium({ headless: true })
   .then((browser) => browser.close().then(() => true), () => false);
 
 test('Chinese Minimal template is discoverable and valid', () => {
@@ -102,7 +98,7 @@ test('Chinese Minimal preserves mixed-language and job order in PDF text extract
   }));
   execFileSync(process.execPath, ['build-cv-html.mjs', input, output, TEMPLATE], { cwd: ROOT });
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await launchChromium({ headless: true });
   try {
     const page = await browser.newPage();
     await page.goto(pathToFileURL(output).href);
@@ -126,7 +122,7 @@ test('Chinese Minimal preserves mixed-language and job order in PDF text extract
 });
 
 test('Chinese Minimal keeps long mixed-language contacts inside the A4 page', {
-  skip: !toolRequired('browser') && !existsSync(chromium.executablePath()) && 'Chromium is not installed',
+  skip: !toolRequired('browser') && !CAN_EXTRACT_PDF && 'chrome-use or pdftotext is not installed',
 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'zh-minimal-layout-'));
   const input = join(dir, 'cv.json');
@@ -146,7 +142,7 @@ test('Chinese Minimal keeps long mixed-language contacts inside the A4 page', {
   }));
   execFileSync(process.execPath, ['build-cv-html.mjs', input, output, TEMPLATE], { cwd: ROOT });
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await launchChromium({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 794, height: 1123 } });
     await page.emulateMedia({ media: 'print' });

@@ -122,11 +122,11 @@ if (QUICK) {
   const workDir = mkdtempSync(join(tmpdir(), 'career-ops-headline-'));
   let browser;
   try {
-    const { chromium } = await import('playwright');
+    const { launchChromium } = await import('../generate-pdf.mjs');
     try {
-      browser = await chromium.launch({ headless: true });
+      browser = await launchChromium({ headless: true });
     } catch (e) {
-      toolUnavailable('browser', `headline PDF check skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);
+      toolUnavailable('browser', `headline PDF check skipped: chrome-use cannot launch (${e.message.split('\n')[0]})`);
     }
     if (browser) {
       const payloadPath = join(workDir, 'payload.json');

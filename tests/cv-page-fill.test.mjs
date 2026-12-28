@@ -42,11 +42,11 @@ const USABLE = (297 / 25.4) * 96 - 96;
 
 let browser;
 try {
-  const { chromium } = await import('playwright');
+  const { launchChromium } = await import('../generate-pdf.mjs');
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await launchChromium({ headless: true });
   } catch (e) {
-    toolUnavailable('browser', `page-fill test skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);
+    toolUnavailable('browser', `page-fill test skipped: chrome-use cannot launch (${e.message.split('\n')[0]})`);
   }
   if (browser) {
     const measure = async (blockPx, extra) => {

@@ -73,7 +73,7 @@ const batch = spawnSync(NODE, [scriptPath, '--no-record',
 ], {
   encoding: 'utf-8',
   timeout: 30000,
-  env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: emptyBrowsers },
+  env: { ...process.env, CHROME_USE_BIN: join(emptyBrowsers, 'chrome-use') },
 });
 rmSync(emptyBrowsers, { recursive: true, force: true });
 const batchOut = `${batch.stdout || ''}${batch.stderr || ''}`;
@@ -83,5 +83,5 @@ if (!batchOut.includes('Fatal:')) pass('the run does not abort on the failed lau
 else fail('the run aborted on the failed launch');
 if (((batch.stdout || '').match(/uncertain/g) || []).length >= 2) pass('every browser-needing URL still gets a verdict');
 else fail('a URL after the failed launch lost its verdict');
-if (batchOut.includes('playwright install')) pass('the reason carries the install hint');
+if (batchOut.includes('install chrome-use')) pass('the reason carries the install hint');
 else fail('the reason carries the install hint');

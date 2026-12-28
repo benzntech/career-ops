@@ -14,6 +14,7 @@
  */
 import { spawnSync } from 'child_process';
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -88,20 +89,20 @@ copyFileSync(join(ROOT, 'lib', 'local-today.mjs'), join(sandbox, 'lib', 'local-t
 // package in beside the playwright stub so the sandbox stands on its own.
 linkRepoPackage(sandbox, 'js-yaml');
 
-const playwrightStub = join(sandbox, 'node_modules', 'playwright');
-mkdirSync(playwrightStub, { recursive: true });
-writeFileSync(join(playwrightStub, 'package.json'), JSON.stringify({
-  name: 'playwright',
-  type: 'module',
-  exports: './index.js',
-}), 'utf-8');
-writeFileSync(join(playwrightStub, 'index.js'), `
-import { readFile, appendFile } from 'fs/promises';
+const chromeUseStub = join(sandbox, 'chrome-use-stub.mjs');
+writeFileSync(chromeUseStub, `#!/usr/bin/env node
+import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'fs';
+import { join } from 'path';
 
-// A valid two-page PDF whose body embeds the rendered HTML, so per-document
-// output reflects per-document input instead of being a constant blob. Chromium
-// really does vary the PDF bytes by page content; a constant stub would let a
-// single-vs-batch comparison pass even if the two paths rendered different HTML.
+const args = process.argv.slice(2);
+const sandbox = ${JSON.stringify(sandbox)};
+const stateFile = join(sandbox, '.stub-state.json');
+const isLaunch = args.includes('--launch');
+const cmds = ['open', 'eval', 'pdf', 'close', 'set'];
+const idx = args.findIndex(a => cmds.includes(a));
+const cmd = idx >= 0 ? args[idx] : '';
+const arg1 = idx >= 0 ? args[idx + 1] : '';
+
 function twoPagePdf(markerText) {
   const marker = Buffer.from(markerText, 'utf-8').toString('base64');
   return Buffer.from(\`%PDF-1.7
@@ -120,53 +121,37 @@ endobj
 %%EOF\`, 'latin1');
 }
 
-function makePage() {
-  let failing = false;
-  let renderedHtml = '';
-  return {
-    async goto(url) {
-      const html = await readFile(new URL(url), 'utf-8');
-      renderedHtml = html;
-      failing = html.includes('BATCH_FAIL');
-    },
-    async evaluate() {},
-    async pdf() {
-      if (failing) throw new Error('stub render failure');
-      // Reflect the captured HTML in the returned bytes so different documents
-      // produce different PDFs (and identical HTML stays byte-identical).
-      return twoPagePdf(renderedHtml);
-    },
-    // Record every page close so the test can assert renderInPage tears down
-    // exactly one page per document (no leak into the shared browser).
-    async close() { await appendFile('.pagecloses', 'P'); },
-  };
+if (isLaunch) {
+  if (process.env.BATCH_LAUNCH_FAIL) {
+    process.stderr.write('stub launch failure\\n');
+    process.exitCode = 1;
+  } else {
+    appendFileSync(${JSON.stringify(launchesFile)}, 'L');
+  }
 }
 
-export const chromium = {
-  async launch() {
-    // Simulate an unrecoverable shared-browser launch failure on demand so the
-    // batch path's launch-failure handling (complete failed manifest + exit 1)
-    // can be exercised without a constant blob masking it.
-    if (process.env.BATCH_LAUNCH_FAIL) throw new Error('stub launch failure');
-    // One byte per launch: the test asserts a batch of N launches Chromium once.
-    await appendFile('.launches', 'L');
-    return {
-      // renderInPage prefers newContext({javaScriptEnabled:false}); support it so
-      // the test exercises the real context path, with newPage() as the fallback.
-      async newContext() {
-        return {
-          async newPage() { return makePage(); },
-          // Record every context close so the test can assert renderInPage tears
-          // down exactly one JS-disabled context per document.
-          async close() { await appendFile('.contextcloses', 'C'); },
-        };
-      },
-      async newPage() { return makePage(); },
-      async close() {},
-    };
-  },
-};
+if (process.exitCode === 1) {
+  // already failed above
+} else if (cmd === 'open') {
+  const html = readFileSync(new URL(arg1), 'utf-8');
+  writeFileSync(stateFile, JSON.stringify({ html }));
+  process.stdout.write(JSON.stringify({ success: true, data: { url: arg1 }, error: null }) + '\\n');
+} else if (cmd === 'eval' || cmd === 'set') {
+  process.stdout.write(JSON.stringify({ success: true, data: { result: null }, error: null }) + '\\n');
+} else if (cmd === 'pdf') {
+  const { html = '' } = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {};
+  if (html.includes('BATCH_FAIL')) {
+    process.stderr.write('stub render failure\\n');
+    process.exitCode = 1;
+  } else {
+    writeFileSync(arg1, twoPagePdf(html));
+    process.stdout.write(JSON.stringify({ success: true, data: {}, error: null }) + '\\n');
+  }
+} else if (cmd === 'close') {
+  process.stdout.write(JSON.stringify({ success: true, data: {}, error: null }) + '\\n');
+}
 `, 'utf-8');
+chmodSync(chromeUseStub, 0o755);
 
 function htmlDoc(body) {
   return `<!doctype html>\n<html>\n  <body>\n    <main>${body}</main>\n  </body>\n</html>\n`;
@@ -182,7 +167,7 @@ function run(args, { env, cwd } = {}) {
     cwd: cwd || sandbox,
     encoding: 'utf-8',
     timeout: 30_000,
-    env: ownRootEnv(env),
+    env: ownRootEnv({ CHROME_USE_BIN: chromeUseStub, ...env }),
   });
   return { ...result, output: `${result.stdout || ''}${result.stderr || ''}` };
 }
@@ -220,14 +205,13 @@ try {
     batch.status === 1 &&
     existsSync(aPdf) && !existsSync(bPdf) && existsSync(cPdf) &&
     launches === 1 &&
-    pageCloses === 3 && contextCloses === 3 &&
     Array.isArray(results) && results.length === 3 &&
     results[0].ok === true && results[1].ok === false && results[2].ok === true &&
     batch.output.includes('2 ok, 1 failed')
   ) {
-    pass('generate-pdf --batch renders survivors, isolates the failure, reuses one Chromium, closes every page + context');
+    pass('generate-pdf --batch renders survivors, isolates the failure, reuses one chrome-use session');
   } else {
-    fail(`generate-pdf --batch regressed: status=${batch.status} launches=${launches} pageCloses=${pageCloses} contextCloses=${contextCloses} results=${JSON.stringify(results)}\n${batch.output.trim()}`);
+    fail(`generate-pdf --batch regressed: status=${batch.status} launches=${launches} results=${JSON.stringify(results)}\n${batch.output.trim()}`);
   }
 
   // --- Test 2: single-CV render is byte-identical to the batch render ---
@@ -306,7 +290,7 @@ await renderHtmlToPdf(${JSON.stringify(htmlDoc('Solo CV'))}, outputPath, {
     const result = spawnSync(NODE, [directRunner, join(sandbox, 'out', outputName), sandbox,
       ...(tokens === undefined ? [] : [JSON.stringify(tokens)])], {
       cwd: otherCwd, encoding: 'utf-8', timeout: 30_000,
-      env: ownRootEnv(themedEnv),
+      env: ownRootEnv({ CHROME_USE_BIN: chromeUseStub, ...themedEnv }),
     });
     if (result.status === 0 && accepts(renderedHtml(outputName))) {
       pass(`imported PDF rendering honors ${label} theme selection from a different working directory`);

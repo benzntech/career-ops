@@ -180,47 +180,60 @@ function doctorWithStubBrowser(stderrLine) {
   }
 }
 
-{
-  const dir = mkdtempSync(join(tmpdir(), 'co-doctor-chromium-empty-'));
+const probeDir = mkdtempSync(join(tmpdir(), 'co-doctor-pw-probe-'));
+const hasPlaywrightProbe = (() => {
   try {
-    const out = doctorChromiumLines(dir);
-    if (/✗ Playwright chromium not installed/.test(out) && (NIXOS || /npx playwright install chromium/.test(out))) {
-      pass('doctor: no browser binary still reports not installed with the install command');
-    } else {
-      fail(`doctor: no browser binary should report not installed with the install command, got:\n${out}`);
-    }
+    return headlessShellPath(probeDir) !== null;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(probeDir, { recursive: true, force: true });
   }
-}
+})();
 
-// A shell-script stub cannot stand in for the browser on Windows.
-if (process.platform === 'win32') {
-  pass('doctor stub-browser cases skipped on Windows (a shell-script stub cannot stand in for the browser)');
+if (!hasPlaywrightProbe) {
+  pass('doctor Playwright headless-shell checks skipped (playwright not installed; chrome-use active)');
 } else {
   {
-    const out = doctorWithStubBrowser('chrome-headless-shell: error while loading shared libraries: libnss3.so: cannot open shared object file: No such file or directory');
-    const fixOk = NIXOS
-      || (APT_ONLY_ELSEWHERE ? /distribution's package manager/.test(out ?? '') : /npx playwright install-deps chromium/.test(out ?? ''));
-    if (out === null) {
-      fail('doctor: could not learn the headless-shell path Playwright launches');
-    } else if (/✗ Playwright chromium is installed but cannot start: .*libnss3\.so/.test(out)
-      && !/not installed/.test(out) && !/npx playwright install chromium/.test(out) && fixOk) {
-      pass('doctor: a binary that cannot load its libraries is not reported as not installed, and gets the dependency fix');
-    } else {
-      fail(`doctor: a binary that cannot load its libraries was misdiagnosed:\n${out}`);
+    const dir = mkdtempSync(join(tmpdir(), 'co-doctor-chromium-empty-'));
+    try {
+      const out = doctorChromiumLines(dir);
+      if (/✗ Playwright chromium not installed/.test(out) && (NIXOS || /npx playwright install chromium/.test(out))) {
+        pass('doctor: no browser binary still reports not installed with the install command');
+      } else {
+        fail(`doctor: no browser binary should report not installed with the install command, got:\n${out}`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   }
 
-  {
-    const out = doctorWithStubBrowser('[1021/101010.000:FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox!');
-    if (out === null) {
-      fail('doctor: could not learn the headless-shell path Playwright launches');
-    } else if (/✗ Playwright chromium is installed but failed to launch: .*No usable sandbox!/.test(out)
-      && !/not installed/.test(out) && !/npx playwright install/.test(out)) {
-      pass('doctor: any other launch failure shows the browser error and no install command');
-    } else {
-      fail(`doctor: any other launch failure was misdiagnosed:\n${out}`);
+  // A shell-script stub cannot stand in for the browser on Windows.
+  if (process.platform === 'win32') {
+    pass('doctor stub-browser cases skipped on Windows (a shell-script stub cannot stand in for the browser)');
+  } else {
+    {
+      const out = doctorWithStubBrowser('chrome-headless-shell: error while loading shared libraries: libnss3.so: cannot open shared object file: No such file or directory');
+      const fixOk = NIXOS
+        || (APT_ONLY_ELSEWHERE ? /distribution's package manager/.test(out ?? '') : /npx playwright install-deps chromium/.test(out ?? ''));
+      if (out === null) {
+        fail('doctor: could not learn the headless-shell path Playwright launches');
+      } else if (/✗ Playwright chromium is installed but cannot start: .*libnss3\.so/.test(out)
+        && !/not installed/.test(out) && !/npx playwright install chromium/.test(out) && fixOk) {
+        pass('doctor: a binary that cannot load its libraries is not reported as not installed, and gets the dependency fix');
+      } else {
+        fail(`doctor: a binary that cannot load its libraries was misdiagnosed:\n${out}`);
+      }
+    }
+
+    {
+      const out = doctorWithStubBrowser('[1021/101010.000:FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox!');
+      if (out === null) {
+        fail('doctor: could not learn the headless-shell path Playwright launches');
+      } else if (/✗ Playwright chromium is installed but failed to launch: .*No usable sandbox!/.test(out)
+        && !/not installed/.test(out) && !/npx playwright install/.test(out)) {
+        pass('doctor: any other launch failure shows the browser error and no install command');
+      } else {
+        fail(`doctor: any other launch failure was misdiagnosed:\n${out}`);
+      }
     }
   }
 }

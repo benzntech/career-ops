@@ -119,8 +119,8 @@ test('the real robotsAllows works as the gate, end to end', async () => {
 test('both real callers pass the gate', () => {
   // Structural: a gate nothing passes is indistinguishable from no gate.
   const checkLiveness = readFileSync(join(ROOT, 'check-liveness.mjs'), 'utf-8');
-  assert.match(checkLiveness, /checkUrlLivenessWithFallback\(page, url, \{ getHeadedPage, robotsGate: robotsAllows \}\)/);
+  assert.match(checkLiveness, /checkUrlLivenessWith(?:ChromeUse)?Fallback\([\s\S]*?robotsGate: robotsAllows/);
   const scan = readFileSync(join(ROOT, 'scan.mjs'), 'utf-8');
   assert.match(scan, /robotsGate = robotsAllows,/, 'verifyOffers defaults its gate to robotsAllows');
-  assert.match(scan, /checkUrlLivenessWithFallback\(page, url, \{ getHeadedPage: \(\) => headed\.get\(\), robotsGate, expectedTitle \}\)/);
+  assert.match(scan, /checkUrlLivenessWith(?:ChromeUse)?Fallback\([\s\S]*?robotsGate/);
 });

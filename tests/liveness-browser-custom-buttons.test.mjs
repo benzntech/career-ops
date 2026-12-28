@@ -32,8 +32,8 @@ const html = (body) => `<!doctype html><html><head>${UKG_BUTTON}</head><body>${b
 
 let browser;
 try {
-  const { chromium } = await import('playwright');
   try {
+    const { chromium } = await import('playwright');
     browser = await chromium.launch({ headless: true });
   } catch (e) {
     toolUnavailable('browser', `custom-element button checks skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);

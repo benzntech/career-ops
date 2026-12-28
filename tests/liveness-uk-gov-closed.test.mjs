@@ -128,8 +128,8 @@ const fixture = (name) => readFileSync(join(ROOT, 'tests', 'fixtures', `uk-gov-$
 
 let browser;
 try {
-  const { chromium } = await import('playwright');
   try {
+    const { chromium } = await import('playwright');
     browser = await chromium.launch({ headless: true });
   } catch (e) {
     toolUnavailable('browser', `UK public-sector page checks skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);

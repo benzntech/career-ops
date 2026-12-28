@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { launchChromium } from '../generate-pdf.mjs';
 import { toolRequired } from './required-tools.mjs';
 import { injectThemeStyle, readStyleTokens } from '../theme-style.mjs';
 
@@ -20,9 +20,7 @@ const BODY_SURFACES = [
   '.job li', '.project-desc', '.edu-title', '.cert-title', '.award-title', '.skill-item',
 ];
 
-test('Chinese Minimal applies profile typography and colors without changing its defaults', {
-  skip: !toolRequired('browser') && !existsSync(chromium.executablePath()) && 'Chromium is not installed',
-}, async () => {
+test('Chinese Minimal applies profile typography and colors without changing its defaults', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'zh-minimal-theme-'));
   let browser;
   try {
@@ -44,7 +42,7 @@ test('Chinese Minimal applies profile typography and colors without changing its
     const html = readFileSync(output, 'utf8');
     writeFileSync(profile, 'style:\n  font_family: "Georgia, serif"\n  font_size: "10pt"\n  accent_color: "#2563eb"\n  secondary_color: "#111827"\n');
     const tokens = readStyleTokens(profile);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchChromium({ headless: true });
     const page = await browser.newPage();
     await page.emulateMedia({ media: 'print' });
 

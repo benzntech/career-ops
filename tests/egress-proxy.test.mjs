@@ -118,12 +118,12 @@ function tableResolver(table) {
     'upskill.mjs'];
   // `import('playwright').Page` in a JSDoc type is not a runtime import.
   const bare = /from\s+['"]playwright['"]|import\(\s*['"]playwright['"]\s*\)(?!\.)/;
-  const hardened = /['"]\.\/lib\/hardened-chromium\.mjs['"]/;
+  const hardened = /['"]\.\/lib\/(?:hardened-chromium|liveness-chrome-use)\.mjs['"]/;
   const offenders = sites.filter((f) => {
     const src = readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
     return bare.test(src) || !hardened.test(src);
   });
-  check(offenders.length === 0, 'every launch site for third-party pages imports chromium from lib/hardened-chromium.mjs',
+  check(offenders.length === 0, 'every launch site for third-party pages uses lib/hardened-chromium.mjs or lib/liveness-chrome-use.mjs',
     `still on bare playwright: ${offenders.join(', ')}`);
 
   // A launch site added later must join the list above (scan-topdev.mjs came

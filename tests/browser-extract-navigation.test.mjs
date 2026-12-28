@@ -33,7 +33,7 @@
 // the fake browser runs. So no case opens a browser, the network, or a socket,
 // and the child refuses to: net.Server#listen throws there.
 import { pass, fail, rmSync, ROOT, NODE } from './helpers.mjs';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -139,27 +139,31 @@ function dom(title, body, pageTitle = title) {
   return { title, text: body, anchors: [], jsonLdDescription: '', jsonLdTitle: '', bodyText: body, pageTitle };
 }
 
+const CHROME_USE_STUB = join(ROOT, 'tests', 'fixtures', 'chrome-use-stub.mjs');
+
 function extract({
   url = URL_, status = 200, navigations = 0, hydrationNavigation = false, landedUrl = CLOSED_URL, landedStatus = 200,
   raw = dom('Let\'s connect!', CLOSED_BODY), error, nonCommitting = false, args = [],
   redirectBeforeGotoResolves = false, replaceStateTo = null, noNavigationTiming = false, pushStateTo = null, reloadStatus = 0,
   reloadBeforeBaseline = 0,
 }) {
-  const r = spawnSync(NODE, ['--import', pathToFileURL(register).href, join(ROOT, 'browser-extract.mjs'), url, ...args], {
+  const stateFile = join(dir, 'stub-state.json');
+  const r = spawnSync(NODE, [join(ROOT, 'browser-extract.mjs'), url, ...args], {
     cwd: dir, encoding: 'utf8', timeout: 60000,
     env: {
       ...process.env,
+      CHROME_USE_BIN: CHROME_USE_STUB,
+      FAKE_STATE_FILE: stateFile,
       FAKE_PAGE: JSON.stringify({
         url, status, landedUrl, landedStatus, navigations, hydrationNavigation, error, raw, nonCommitting,
         redirectBeforeGotoResolves, replaceStateTo, noNavigationTiming, pushStateTo, reloadStatus, reloadBeforeBaseline,
       }),
     },
   });
-  // The error is the JSON line; newer Node versions add a deprecation warning
-  // for module.register() after it.
   let parsedError = null;
   try { parsedError = JSON.parse(r.stderr.split('\n').find((l) => l.startsWith('{')) || 'null'); } catch { /* not JSON */ }
-  const evaluates = r.stderr.split('\n').filter((l) => l.startsWith('evaluate#')).length;
+  let evaluates = 0;
+  try { evaluates = JSON.parse(readFileSync(stateFile, 'utf8')).calls || 0; } catch { /* no state */ }
   let emitted = null;
   try { emitted = r.status === 0 ? JSON.parse(r.stdout) : null; } catch { /* not JSON */ }
   return { status: r.status, stdout: r.stdout, emitted, error: parsedError, evaluates };

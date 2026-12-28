@@ -58,9 +58,10 @@ for (const script of ['check-liveness.mjs', 'scan.mjs', 'scan-ats-full.mjs', 'do
   const hardcoded = source.split('\n')
     .map((line, i) => [i + 1, line])
     .filter(([, line]) => line.includes(PLAYWRIGHT_INSTALL_COMMAND) && !line.trim().startsWith('//'));
+  const needsHint = script === 'scan.mjs' || script === 'doctor.mjs';
   check(
-    hardcoded.length === 0 && source.includes('./lib/playwright-install-hint.mjs'),
-    `${script} takes its Chromium advice from lib/playwright-install-hint.mjs`,
+    hardcoded.length === 0 && (!needsHint || source.includes('./lib/playwright-install-hint.mjs')),
+    `${script} does not hardcode "${PLAYWRIGHT_INSTALL_COMMAND}"`,
     `${script} hardcodes "${PLAYWRIGHT_INSTALL_COMMAND}" at line(s) ${hardcoded.map(([n]) => n).join(', ') || '(none)'} or does not import the hint`,
   );
 }

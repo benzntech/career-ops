@@ -88,5 +88,5 @@ test('doctor reports a missing package.json as a failed check when packages are 
 
 test('the human doctor runs in this file launch no browser', () => {
   const run = runDoctor(doctorCheckout({ packageJson: realPackageJson, nodeModules: true }), []);
-  assert.match(run.output, /Playwright chromium: skipped/);
+  assert.match(run.output, /(?:chrome-use \/ Playwright|Playwright chromium): skipped/);
 });

@@ -13,7 +13,7 @@
 // that the archive-posting child gets it too, serves the posting, so nothing
 // opens a browser or touches the network.
 import { pass, fail, rmSync, ROOT, NODE } from './helpers.mjs';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -38,39 +38,37 @@ try {
   // whose text is the page text.
   const savedPdf = readFileSync(join(ROOT, 'tests', 'fixtures', 'saved-posting.pdf'));
   const body = 'Platform Engineer at Example. Build reliable services, support production operations, and improve platform observability. Work with engineering teams on software delivery and incident response.';
-  const fake = join(root, 'fake-playwright.mjs');
-  writeFileSync(fake, `
-const page = {
-  _url: null,
-  async goto(url) { page._url = url; return { status: () => 200 }; },
-  url() { return page._url; },
-  async waitForTimeout() {},
-  async title() { return 'Platform Engineer | Recruiting Partner'; },
-  async $eval() { return 'Platform Engineer'; },
-  async evaluate() { return ${JSON.stringify(body)}; },
-  async emulateMedia() {},
-  async pdf() { return Buffer.from(${JSON.stringify(savedPdf.toString('base64'))}, 'base64'); },
-};
-export const chromium = {
-  launch: async () => ({
-    newContext: async () => ({ newPage: async () => page, route: async () => {}, close: async () => {} }),
-    close: async () => {},
-  }),
-};
-`);
-  const hooks = join(root, 'hooks.mjs');
-  writeFileSync(hooks, `
-const FAKE = ${JSON.stringify(pathToFileURL(fake).href)};
-export async function resolve(specifier, context, nextResolve) {
-  if (specifier === 'playwright') return { url: FAKE, shortCircuit: true };
-  return nextResolve(specifier, context);
+  const stubPath = join(root, 'chrome-use-stub.mjs');
+  writeFileSync(stubPath, `#!/usr/bin/env node
+import { writeFileSync } from 'fs';
+import { chmodSync } from 'fs';
+const args = process.argv.slice(2);
+const cmds = ['open', 'eval', 'pdf', 'close'];
+const idx = args.findIndex(a => cmds.includes(a));
+const cmd = idx >= 0 ? args[idx] : '';
+const arg1 = idx >= 0 ? args[idx + 1] : '';
+
+if (cmd === 'open') {
+  process.stdout.write(JSON.stringify({ success: true, data: { url: arg1 }, error: null }) + '\\n');
+} else if (cmd === 'eval') {
+  if (arg1 === 'location.href') {
+    process.stdout.write(JSON.stringify({ success: true, data: { result: arg1 === 'location.href' ? '${'https://job-boards.greenhouse.io/acme/jobs/7009'}' : '' }, error: null }) + '\\n');
+  } else if (arg1.includes('getEntriesByType')) {
+    process.stdout.write(JSON.stringify({ success: true, data: { result: { httpStatus: 200, pageTitle: 'Platform Engineer | Recruiting Partner', h1Text: 'Platform Engineer', bodyText: ${JSON.stringify(body)} } }, error: null }) + '\\n');
+  } else {
+    process.stdout.write(JSON.stringify({ success: true, data: { result: null }, error: null }) + '\\n');
+  }
+} else if (cmd === 'pdf') {
+  writeFileSync(arg1, Buffer.from(${JSON.stringify(savedPdf.toString('base64'))}, 'base64'));
+  process.stdout.write(JSON.stringify({ success: true, data: {}, error: null }) + '\\n');
+} else if (cmd === 'close') {
+  process.stdout.write(JSON.stringify({ success: true, data: {}, error: null }) + '\\n');
 }
-`);
-  const register = join(root, 'register.mjs');
-  writeFileSync(register, `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(hooks).href)});\n`);
+`, 'utf-8');
+  chmodSync(stubPath, 0o755);
 
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CAREER_OPS_|NODE_OPTIONS$)/.test(k)));
-  Object.assign(env, { CAREER_OPS_ROOT: root, CAREER_OPS_TRACKER: tracker, NODE_OPTIONS: `--import=${pathToFileURL(register).href}` });
+  Object.assign(env, { CAREER_OPS_ROOT: root, CAREER_OPS_TRACKER: tracker, CHROME_USE_BIN: stubPath });
   const record = () => {
     const r = spawnSync(NODE, [join(ROOT, 'outcome.mjs'), '8', 'rejected', '--json'], { cwd: root, encoding: 'utf-8', timeout: 120000, env });
     let json = null;

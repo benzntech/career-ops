@@ -40,16 +40,22 @@ try {
   if (tail.bodyText.includes('no longer available.') && tail.bodyText.length === sample.length) pass('normalizeJd keeps the whole head+tail body sample');
   else fail(`body sample was cut: ${tail.bodyText.length} of ${sample.length} chars`);
 
-  const { chromium } = await import('playwright');
+  const { ChromeUseSession } = await import(pathToFileURL(join(ROOT, 'lib', 'liveness-chrome-use.mjs')).href);
+  const session = new ChromeUseSession(`test-unavailable-${process.pid}`, { headed: false });
+  browser = session;
+  const page = {
+    evaluate: (fn) => session.evaluate(`(${fn.toString()})()`),
+  };
+  let canLaunch = true;
   try {
-    browser = await chromium.launch({ headless: true });
+    await session.open('about:blank');
   } catch (e) {
-    toolUnavailable('browser', `readDom unavailable-page tests skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);
+    canLaunch = false;
+    toolUnavailable('browser', `readDom unavailable-page tests skipped: chrome-use cannot launch (${e.message.split('\n')[0]})`);
   }
-  if (browser) {
-    const page = await browser.newPage();
+  if (canLaunch) {
     const classify = async (html) => {
-      await page.setContent(html);
+      await session.open(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
       const raw = await readDom(page);
       return jdFailure(normalizeJd(raw, 'https://x.example/job/9'), 12000);
     };

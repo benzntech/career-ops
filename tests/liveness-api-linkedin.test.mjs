@@ -228,7 +228,10 @@ const API = `https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/${ID}`;
 {
   const src = readFileSync(join(ROOT, 'check-liveness.mjs'), 'utf-8');
   const apiAt = src.indexOf('checkLivenessViaApi(');
-  const browserAt = src.indexOf('checkUrlLivenessWithFallback(');
+  const browserAt = Math.max(
+    src.indexOf('checkUrlLivenessWithChromeUseFallback('),
+    src.indexOf('checkUrlLivenessWithFallback('),
+  );
   check('check-liveness.mjs consults the API rung before the browser rung',
     apiAt > -1 && browserAt > -1 && apiAt < browserAt, `api=${apiAt} browser=${browserAt}`);
 }

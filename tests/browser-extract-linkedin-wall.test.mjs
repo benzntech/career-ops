@@ -87,10 +87,17 @@ const JD_BODY = `Senior Platform Engineer\n\n${'You will own the infrastructure 
 
 const dom = (title, body, pageTitle = title) => ({ title, text: body, anchors: [], jsonLdDescription: '', jsonLdTitle: '', bodyText: body, pageTitle });
 
+const CHROME_USE_STUB = join(ROOT, 'tests', 'fixtures', 'chrome-use-stub.mjs');
+
 function extract({ url = POSTING, responseUrl = url, status = 200, landedUrl = null, landedStatus = 200, raw, replaceStateTo = null, noNavigationTiming = false }) {
-  const r = spawnSync(NODE, ['--import', pathToFileURL(register).href, join(ROOT, 'browser-extract.mjs'), url], {
+  const r = spawnSync(NODE, [join(ROOT, 'browser-extract.mjs'), url], {
     cwd: dir, encoding: 'utf8', timeout: 60000,
-    env: { ...process.env, FAKE_PAGE: JSON.stringify({ responseUrl, status, landedUrl, landedStatus, raw, replaceStateTo, noNavigationTiming }) },
+    env: {
+      ...process.env,
+      CHROME_USE_BIN: CHROME_USE_STUB,
+      FAKE_STATE_FILE: join(dir, 'stub-state.json'),
+      FAKE_PAGE: JSON.stringify({ responseUrl, status, landedUrl, landedStatus, raw, replaceStateTo, noNavigationTiming, landOnHydration: Boolean(landedUrl) }),
+    },
   });
   let error = null;
   try { error = JSON.parse(r.stderr.split('\n').find((l) => l.startsWith('{')) || 'null'); } catch { /* not JSON */ }

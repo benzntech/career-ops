@@ -52,10 +52,10 @@ if (/await assertSafeRemoteUrl\(url\)/.test(body)
   && /fetchResponse\(finalUrl, \{[\s\S]*?redirect: 'manual'/.test(body)
   && /finalUrl = new URL\(location, finalUrl\)\.href;\s*await assertSafeRemoteUrl\(finalUrl\);/.test(body)
   && !/\bawait fetch\(/.test(body)
-  && /import\('\.\/lib\/hardened-chromium\.mjs'\)/.test(body)) {
-  pass('fetchJobPage checks the URL, every fallback redirect hop, and launches the hardened chromium');
+  && /(?:ChromeUseSession|import\('\.\/lib\/hardened-chromium\.mjs'\))/.test(body)) {
+  pass('fetchJobPage checks the URL, every fallback redirect hop, and uses chrome-use');
 } else {
-  fail('fetchJobPage lost a guard: initial check, per-hop check with redirect: manual, or the hardened chromium');
+  fail('fetchJobPage lost a guard: initial check, per-hop check with redirect: manual, or browser fetch');
 }
 if (/await assertSafeRemoteUrl\(c\.api\);\s*(?:\/\/[^\n]*\n\s*)*const r = await fetch\(c\.api, \{ redirect: 'error' \}\)/.test(src)) {
   pass('the Greenhouse scan awaits the guard and refuses redirects');

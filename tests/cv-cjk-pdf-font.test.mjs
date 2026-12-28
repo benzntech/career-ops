@@ -183,11 +183,11 @@ if (!fontFile) {
   const decl = readFileSync(join(ROOT, 'templates/cv-template.html'), 'utf8').match(/--font-family:\s*([^;]+);/)[1].trim();
   let browser;
   try {
-    const { chromium } = await import('playwright');
+    const { launchChromium } = await import('../generate-pdf.mjs');
     try {
-      browser = await chromium.launch({ headless: true });
+      browser = await launchChromium({ headless: true });
     } catch (e) {
-      toolUnavailable('browser', `Han PDF check skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);
+      toolUnavailable('browser', `Han PDF check skipped: chrome-use cannot launch (${e.message.split('\n')[0]})`);
     }
     if (browser) {
       const page = await browser.newPage();

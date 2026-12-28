@@ -11,7 +11,7 @@
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { launchChromium } from '../generate-pdf.mjs';
 import { waitForJobText } from '../openrouter-runner.mjs';
 import { toolRequired } from './required-tools.mjs';
 
@@ -35,7 +35,7 @@ let launchError = null;
 
 before(async () => {
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await launchChromium({ headless: true });
   } catch (err) {
     launchError = err;
   }

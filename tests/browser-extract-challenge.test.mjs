@@ -55,11 +55,18 @@ const URL_ = 'https://careers.example.com/jobs/1';
 const CHALLENGE_BODY = `Humans only\n\n${'Please wait while we check that your browser can reach careers.example.com securely. '.repeat(9)}\nRay ID: 8f2c0a1b2c3d4e5f`;
 const JD_BODY = `Senior Platform Engineer\n\n${'You will own the infrastructure that runs our payments platform, from provisioning to deployment. '.repeat(5)}`;
 
+const CHROME_USE_STUB = join(ROOT, 'tests', 'fixtures', 'chrome-use-stub.mjs');
+
 function extract(status, pageTitle, h1, body) {
   const raw = { title: h1, text: body, anchors: [], jsonLdDescription: '', jsonLdTitle: '', bodyText: body, pageTitle };
-  const r = spawnSync(NODE, ['--import', pathToFileURL(register).href, join(ROOT, 'browser-extract.mjs'), URL_], {
+  const r = spawnSync(NODE, [join(ROOT, 'browser-extract.mjs'), URL_], {
     cwd: dir, encoding: 'utf8', timeout: 60000,
-    env: { ...process.env, FAKE_PAGE: JSON.stringify({ status, url: URL_, raw }) },
+    env: {
+      ...process.env,
+      CHROME_USE_BIN: CHROME_USE_STUB,
+      FAKE_STATE_FILE: join(dir, 'stub-state.json'),
+      FAKE_PAGE: JSON.stringify({ status, url: URL_, raw }),
+    },
   });
   // The error is the JSON line; newer Node versions add a deprecation warning
   // for module.register() after it.

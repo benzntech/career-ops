@@ -18,9 +18,10 @@ export async function resolve(specifier, context, next) {
 const run = (args) => spawnSync(NODE, ['--import', SIMULATE_PLAYWRIGHT_NOT_INSTALLED, join(ROOT, 'check-liveness.mjs'), ...args], {
   encoding: 'utf-8',
   timeout: 30000,
+  env: { ...process.env, CHROME_USE_BIN: '/nonexistent/chrome-use' },
 });
 
-console.log('\ncheck-liveness — playwright package not loadable');
+console.log('\ncheck-liveness — playwright package not loadable and chrome-use missing');
 
 const help = run(['--help']);
 if (help.status === 0 && (help.stdout || '').includes('Usage:')) pass('--help prints usage without playwright');
@@ -28,10 +29,10 @@ else fail(`--help without playwright exited ${help.status}: ${JSON.stringify((he
 
 const batch = run(['--no-record', 'https://careers.example.com/closed/job-1']);
 const out = `${batch.stdout || ''}${batch.stderr || ''}`;
-if (batch.status === 1) pass('a browser-needing URL without playwright exits 1 (uncertain)');
-else fail(`a browser-needing URL without playwright exited ${batch.status}: ${JSON.stringify(out.slice(0, 300))}`);
-if (/uncertain/.test(batch.stdout || '') && /browser unavailable/.test(batch.stdout || '') && /npm install/.test(batch.stdout || '') && !/npx playwright install/.test(batch.stdout || '')) pass('the URL is reported uncertain and a missing package points at npm install');
-else fail(`the URL was not reported uncertain with npm install: ${JSON.stringify(out.slice(0, 400))}`);
+if (batch.status === 1) pass('a browser-needing URL without chrome-use exits 1 (uncertain)');
+else fail(`a browser-needing URL without chrome-use exited ${batch.status}: ${JSON.stringify(out.slice(0, 300))}`);
+if (/uncertain/.test(batch.stdout || '') && /browser unavailable/.test(batch.stdout || '') && /install chrome-use/.test(batch.stdout || '') && !/npx playwright install/.test(batch.stdout || '')) pass('the URL is reported uncertain and a missing chrome-use points at install chrome-use');
+else fail(`the URL was not reported uncertain with install chrome-use: ${JSON.stringify(out.slice(0, 400))}`);
 if (!/ERR_MODULE_NOT_FOUND|node:internal/.test(batch.stderr || '')) pass('no module-resolution stack trace');
 else fail(`check-liveness crashed at import: ${JSON.stringify((batch.stderr || '').slice(0, 300))}`);
 

@@ -57,7 +57,7 @@ If `linkedin-mcp` (or LinkedIn MCP server) is connected, you can use native MCP 
 - `send_message(to_member_id, message)` -- Send message / InMail (confirm with user first)
 - `get_inbox()`, `search_conversations(query)` -- Recent conversations
 
-1. **Find ONE target** via linkedin-mcp or WebSearch -- search in this order and stop at the first
+1. **Find ONE target** via WebSearch (or linkedin-mcp tools above when connected) -- search in this order and stop at the first
    one you can actually confirm:
    - Hiring manager of the team (usually the strongest primary at this stage)
    - Assigned recruiter

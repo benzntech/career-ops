@@ -25,8 +25,8 @@ const html = (body) => `<!doctype html><html><body>${body}</body></html>`;
 
 let browser;
 try {
-  const { chromium } = await import('playwright');
   try {
+    const { chromium } = await import('playwright');
     browser = await chromium.launch({ headless: true });
   } catch (e) {
     toolUnavailable('browser', `own Apply link checks skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);

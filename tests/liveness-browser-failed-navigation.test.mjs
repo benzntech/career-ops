@@ -153,8 +153,8 @@ expectCodes(
 const POSTING_HTML = `<!doctype html><html><body><main><h1>Senior Analyst</h1><p>${POSTING_TEXT}</p><button>Apply now</button></main></body></html>`;
 let browser;
 try {
-  const { chromium } = await import('playwright');
   try {
+    const { chromium } = await import('playwright');
     browser = await chromium.launch({ headless: true });
   } catch (e) {
     toolUnavailable('browser', `failed-navigation checks on Chromium skipped: Chromium cannot launch (${e.message.split('\n')[0]})`);

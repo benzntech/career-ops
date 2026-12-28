@@ -331,27 +331,7 @@ Paste a job URL or description into your AI CLI. career-ops checks that a linked
 
 `/career-ops` with nothing after it shows the command menu in the CLIs that use it. Plain language works in every supported CLI. As a Claude Code plugin, the command is `/career-ops:career-ops`.
 
-### OpenClaw
-
-OpenClaw uses the standalone skill pack in `openclaw-skills/`. Each mode is exposed as its own skill instead of routing through `/career-ops`:
-
-```text
-openclaw-skills/
-├── oferta/         # Full JD evaluation
-├── pdf/            # ATS PDF generation
-├── scan/           # Portal scanner
-├── tracker/        # Tracker queries and updates
-├── deep/           # Company research
-├── contacto/       # Outreach drafts
-├── batch/          # Parallel batch workflow
-├── patterns/       # Rejection pattern analysis
-├── followup/       # Follow-up cadence
-└── interview-prep/ # Interview prep dossier
-```
-
-Copy or symlink this directory into your OpenClaw skills location, then invoke the skills by name from OpenClaw.
-
-## How It Works
+All of them share one router, `.agents/skills/career-ops/SKILL.md`, and the same `modes/*.md` files, so every CLI routes a request the same way (browser-heavy modes also need Playwright tools). Slash commands are not guaranteed in Codex: ask in plain language, or run one prompt headless with `codex exec "Evaluate this JD with career-ops auto-pipeline: https://company.com/jobs/123"` ([docs/CODEX.md](docs/CODEX.md)). How to run it in each supported CLI, headless commands where a CLI has one, and per-CLI setup notes are in [docs/SUPPORTED_CLIS.md](docs/SUPPORTED_CLIS.md).
 
 ### The everyday commands
 
@@ -374,6 +354,7 @@ Copy or symlink this directory into your OpenClaw skills location, then invoke t
 | Command | What it does |
 | --- | --- |
 | [`scan`](modes/scan.md) | Scan portals and discover new offers |
+| [`scan-auth`](modes/scan-auth.md) | Scan login-walled portals (LinkedIn, Naukri, Indeed, Instahyre) through a persistent browser session (`node scan-auth.mjs --login <portal>` first). Fork-local mode |
 | [`discover`](modes/discover.md) | Resolve a list of company names to scannable ATS boards. Previews by default; adds them to `portals.yml` only with `--write` (zero-token) |
 | [`pipeline`](modes/pipeline.md) | Process pending URLs from the inbox (`data/pipeline.md`) |
 | [`capture`](modes/capture.md) | Record a posting in the inbox (plus its JD text when you have it) without evaluating it. For "save this for later" |
@@ -457,6 +438,26 @@ Copy or symlink this directory into your OpenClaw skills location, then invoke t
 | [`update`](modes/update.md) | Update career-ops system files, with a diff preview and compatibility check |
 
 </details>
+
+### OpenClaw
+
+OpenClaw uses the standalone skill pack in `openclaw-skills/`. Each mode is exposed as its own skill instead of routing through `/career-ops`:
+
+```text
+openclaw-skills/
+├── oferta/         # Full JD evaluation
+├── pdf/            # ATS PDF generation
+├── scan/           # Portal scanner
+├── tracker/        # Tracker queries and updates
+├── deep/           # Company research
+├── contacto/       # Outreach drafts
+├── batch/          # Parallel batch workflow
+├── patterns/       # Rejection pattern analysis
+├── followup/       # Follow-up cadence
+└── interview-prep/ # Interview prep dossier
+```
+
+Copy or symlink this directory into your OpenClaw skills location, then invoke the skills by name from OpenClaw.
 
 ## Pre-configured Portals
 

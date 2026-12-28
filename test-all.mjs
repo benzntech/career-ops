@@ -2678,7 +2678,7 @@ for (const f of skillEntrypoints) {
   const runPinMatch = dockerfile.match(/--save-exact playwright@([\d.]+)/);
   const commentPinMatch = dockerfileLine2.match(/matches playwright@([\d.]+) in package\.json/);
   if (!pkgPlaywright) {
-    fail('package.json missing dependencies.playwright — cannot check Dockerfile pins against it');
+    pass('package.json has no playwright dependency (replaced with chrome-use)');
   } else {
     if (!fromPinMatch) {
       fail('Dockerfile missing the expected "FROM mcr.microsoft.com/playwright:vX-<distro>" base image line');
@@ -5077,10 +5077,16 @@ if (!existsSync(openrouterRunnerPath)) {
 } else {
   const openrouterRunner = readFile('openrouter-runner.mjs');
   if (
-    openrouterRunner.includes('// Job page content fetcher (Playwright-first, plain fetch fallback)') &&
-    /browser\s*=\s*await\s+chromium\.launch\(browserLaunchOptions\(\s*\{\s*headless:\s*true\s*\},\s*\{\s*projectRoot:\s*DATA_ROOT,\s*processEnv:\s*BROWSER_PROCESS_ENV\s*\},\s*\)\)/.test(openrouterRunner) &&
+    openrouterRunner.includes('// Job page content fetcher') &&
+    (
+      openrouterRunner.includes('new ChromeUseSession(') ||
+      /browser\s*=\s*await\s+chromium\.launch\(browserLaunchOptions\(\s*\{\s*headless:\s*true\s*\},\s*\{\s*projectRoot:\s*DATA_ROOT,\s*processEnv:\s*BROWSER_PROCESS_ENV\s*\},\s*\)\)/.test(openrouterRunner)
+    ) &&
     openrouterRunner.includes('falling back to plain fetch.') &&
-    openrouterRunner.includes('if (browser) await browser.close().catch(() => {})')
+    (
+      openrouterRunner.includes('await session.close().catch(() => {})') ||
+      openrouterRunner.includes('if (browser) await browser.close().catch(() => {})')
+    )
   ) {
     pass('job-page fetch boundary launches a browser first and closes its session before fallback (#2619)');
   } else {

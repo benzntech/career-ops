@@ -370,24 +370,213 @@ function checkTrackedBakFiles(root) {
   };
 }
 
-async function checkPlaywright() {
+// A checkout made without symlink support (Windows without Developer Mode,
+// core.symlinks=false) writes each per-CLI skill entrypoint as a regular file
+// holding only the symlink target text, so that CLI loads a ~43-byte skill with
+// no router in it (career-ops#4589). update-system.mjs apply repairs these via
+// ensureSkillEntrypoints, but apply returns early on an install that is already
+// up to date, so a fresh clone never reaches it and nothing else says why
+// /career-ops does nothing. Read-only on purpose (doctor must not write): it
+// names the stubs and the one command that materializes them.
+// One script for every shell, deliberately free of quote characters so each
+// shell can wrap it in its own: backticks for the one string, and both paths
+// arrive as separate argv words, never interpolated into the script. (Read back
+// with argv.at(-n): tests/main-guard-convention.test.mjs bans the literal
+// entry-path index in source files, printed strings included.)
+const MATERIALIZE_SCRIPT = 'import(require(`url`).pathToFileURL(process.argv.at(-2)).href).then(m=>console.log(m.materializeSkillEntrypoints(process.argv.at(-1))))';
+
+// --target accepts any path, so what is printed has to be literal when pasted.
+// Each shell expands something different inside the quoting it prefers:
+//   sh          single quotes are fully literal; a quote is closed, escaped, reopened
+//   PowerShell  single quotes are literal ($(...), $HOME stay text); a quote is
+//               escaped by doubling it, and PowerShell also treats the curly
+//               and low quotes as quote characters, so those double too
+//   cmd         double quotes are the only form, and %VAR% is expanded inside
+//               them with no escape on an interactive line (a Windows path may
+//               contain %, and a double quote cannot occur in one)
+const quoteSh = (v) => `'${v.replace(/'/g, `'\\''`)}'`;
+const quotePowerShell = (v) => `'${v.replace(/['\u2018\u2019\u201A\u201B]/g, (c) => c + c)}'`;
+const quoteCmd = (v) => `"${v}"`;
+
+function repairCommands(root) {
+  const mod = join(root, 'scaffolder', 'bin', 'skill-entrypoints.mjs');
+  const updater = join(root, 'update-system.mjs');
+  const forms = (quote) => ({
+    materialize: `node -e ${quote(MATERIALIZE_SCRIPT)} ${quote(mod)} ${quote(root)}`,
+    update: `node ${quote(updater)} apply --confirm`,
+  });
+  const lines = [];
+  const section = (heading, f) => lines.push(heading.materialize, f.materialize, heading.update, f.update);
+  const heading = {
+    materialize: 'Repair them now, no update needed:',
+    update: 'Or update (this only repairs them when an update is actually applied):',
+  };
+  if (process.platform !== 'win32') {
+    section(heading, forms(quoteSh));
+    return lines;
+  }
+  const label = (shell) => ({
+    materialize: `${heading.materialize} (${shell})`,
+    update: `${heading.update} (${shell})`,
+  });
+  section(label('PowerShell'), forms(quotePowerShell));
+  if (root.includes('%')) {
+    lines.push('cmd.exe form not shown: this path contains %, which cmd always expands. Use the PowerShell commands above.');
+  } else {
+    section(label('cmd.exe'), forms(quoteCmd));
+  }
+  return lines;
+}
+
+function checkSkillEntrypoints(root) {
+  const stubs = [];
+  for (const entry of SKILL_ENTRYPOINTS) {
+    const entryPath = join(root, ...entry.path.split('/'));
+    try {
+      const stat = lstatSync(entryPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      if (readFileSync(entryPath, 'utf-8').trim() === entry.pointer) stubs.push(entry.path);
+    } catch {
+      // Missing or unreadable: not a stub. A CLI the user never installed is
+      // not worth a warning, and ensureSkillEntrypoints creates absent ones.
+    }
+  }
+  if (stubs.length === 0) {
+    return { pass: true, label: 'CLI skill entrypoints are real files or symlinks' };
+  }
+  return {
+    warn: true,
+    label: `${stubs.length} CLI skill entrypoint${stubs.length === 1 ? ' is' : 's are'} a symlink-target stub, not the skill — this checkout has no symlink support, so that CLI loads an empty /career-ops`,
+    // Materializing first: it is the repair that works on the clone this
+    // warning is most likely for, one that is already up to date, where apply
+    // returns before reaching ensureSkillEntrypoints. Both are built from the
+    // root the check just inspected, so they act on that checkout from whatever
+    // directory they are pasted into.
+    fix: [
+      ...stubs,
+      ...repairCommands(root),
+    ],
+  };
+}
+
+// Missing shared libraries are a host problem, not a download problem: the
+// browser is there and `npx playwright install` skips it. Playwright's own
+// remedy is install-deps, which installs system packages and so needs root.
+// It only knows apt (#4223), so on any other Linux it would fail with
+// "apt-get: command not found"; there the distro's own package manager is the
+// fix.
+function isDebianLike() {
+  try {
+    const osRelease = readFileSync('/etc/os-release', 'utf-8');
+    return /^(?:ID|ID_LIKE)=.*\b(?:debian|ubuntu)\b/m.test(osRelease);
+  } catch {
+    return false;
+  }
+}
+
+function playwrightDepsFix() {
+  if (isNixOS()) return playwrightInstallFix();
+  // On Windows the missing pieces are Media Foundation DLLs. install-deps
+  // installs them through Playwright's install_media_pack.ps1, which enables a
+  // Windows Server feature and so needs an administrator shell; Windows N
+  // editions lack them by design and need Microsoft's Media Feature Pack.
+  if (process.platform === 'win32') {
+    return [
+      'Run in an administrator terminal: npx playwright install-deps chromium',
+      'On a Windows N edition, install the Media Feature Pack from Microsoft instead (Settings → Apps → Optional features).',
+    ];
+  }
+  if (process.platform === 'linux' && !isDebianLike()) {
+    return 'Install the packages that provide these libraries with your distribution\'s package manager. `npx playwright install-deps` uses apt-get, so it only works on Debian and Ubuntu.';
+  }
+  const sudo = process.platform !== 'win32' && process.getuid?.() ? 'sudo ' : '';
+  return `Run: ${sudo}npx playwright install-deps chromium`;
+}
+
+// Set by the suites that spawn doctor many times to test other checks: each
+// browser launch costs seconds, and two per run add up to timeouts under load.
+const SKIP_BROWSER_ENV = 'CAREER_OPS_DOCTOR_SKIP_BROWSER';
+const skipBrowserLaunch = () => Boolean(process.env[SKIP_BROWSER_ENV]);
+
+async function checkPlaywright(browserProcessEnv) {
+  if (skipBrowserLaunch()) return { pass: true, label: `chrome-use / Playwright: skipped (${SKIP_BROWSER_ENV} is set)` };
+  let chromium;
   try {
     execFileSync('chrome-use', ['--version'], { stdio: 'ignore' });
     return { pass: true, label: 'chrome-use browser installed' };
-  } catch {
-    let chromium;
-    try {
-      ({ chromium } = await import('playwright'));
-      const browser = await chromium.launch({ headless: true });
-      await browser.close();
-      return { pass: true, label: 'Playwright chromium installed' };
-    } catch {
+  } catch { /* fall back to the Playwright checks below */ }
+  try {
+    ({ chromium } = await import('playwright'));
+  } catch (err) {
+    // The package itself is missing or broken, so there is no browser to
+    // install yet: `npx playwright install` would fetch a CLI whose version
+    // need not match the one package.json pins.
+    const notFound = err?.code === 'ERR_MODULE_NOT_FOUND';
+    return {
+      pass: false,
+      label: notFound
+        ? 'Playwright chromium could not be checked: the playwright package is not installed'
+        : `Playwright chromium could not be checked: the playwright package failed to load (${String(err?.message ?? err).split('\n')[0]})`,
+      fix: 'Run: npm install -g chrome-use',
+    };
+  }
+  // Validate by launching — chromium.executablePath() points at Chrome for Testing
+  // (full binary) but chromium.launch() may use the headless-shell binary, which
+  // lives at a different path and requires a separate install. Launching directly
+  // tests the exact binary the runtime uses and catches stub-installs (directory
+  // present but no binary — just ABOUT + LICENSE files).
+  let browser;
+  // The browser PDF rendering launches: the configured one or the bundled
+  // Chromium. checkRemotePageBrowser covers the launch third-party pages get,
+  // which can succeed on the system Chrome with this one missing.
+  const override = resolveBrowserExecutable({ projectRoot, processEnv: browserProcessEnv });
+  try {
+    browser = await chromium.launch(browserLaunchOptions(
+      { headless: true },
+      { projectRoot, processEnv: browserProcessEnv, localContentOnly: true },
+    ));
+    return {
+      pass: true,
+      label: override
+        ? `Playwright chromium installed (using the ${override.source === 'env' ? 'configured' : 'auto-detected'} browser at ${override.path})`
+        : 'Playwright chromium installed',
+    };
+  } catch (err) {
+    // Only a missing binary is fixed by installing it. Everything else means
+    // the binary is present and failed to start, so the advice follows the
+    // error Playwright reported instead of repeating a no-op install.
+    const cause = classifyChromiumLaunchError(err);
+    // Either cause can be sidestepped by pointing career-ops at a
+    // Chromium-family browser the machine already has.
+    const overrideHint = override
+      ? ` The browser it tried is the one configured for career-ops (${override.path}); clear that setting to fall back to the bundled Chromium.`
+      : ' Or, to use a browser this machine already has instead of the bundled'
+        + ' Chromium (e.g. on an OS too old for it), set'
+        + ' PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/path/to/browser, or'
+        + ' CAREER_OPS_BROWSER_AUTODETECT=true to detect an installed'
+        + ' Brave/Chrome/Edge, in your shell or the data-root .env.';
+    if (cause.kind === 'missing-executable') {
       return {
         pass: false,
-        label: 'Browser automation tool not installed (chrome-use)',
-        fix: 'Run: npm install -g chrome-use',
+        label: 'Playwright chromium not installed',
+        fix: playwrightInstallFix() + overrideHint,
       };
     }
+    if (cause.kind === 'missing-libraries') {
+      const which = cause.libraries.length ? ` (${cause.libraries.join(', ')})` : '';
+      return {
+        pass: false,
+        label: `Playwright chromium is installed but cannot start: the system libraries it needs are missing${which}`,
+        fix: playwrightDepsFix(),
+      };
+    }
+    return {
+      pass: false,
+      label: `Playwright chromium is installed but failed to launch: ${cause.detail}`,
+      fix: 'Reinstalling will not fix this, because the browser is already installed. If doctor runs inside a sandbox or container, check that it allows a browser process to start.' + overrideHint,
+    };
+  } finally {
+    try { await browser?.close(); } catch { /* ignore */ }
   }
 }
 

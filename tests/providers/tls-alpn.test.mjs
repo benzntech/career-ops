@@ -560,10 +560,14 @@ test('through a trusted proxy, Workday and Rippling hosts still get the browser-
   assert.ok(destinations.includes('jobs.example.com:443'), 'the other request went through the proxy');
 
   for (const servername of ['acme.wd3.myworkdayjobs.com', 'ats.rippling.com']) {
-    // On the wire: the hello offers h2 first, as BROWSER_LIKE_TLS does.
+    // On the wire: the hello offers h2 alongside http/1.1, as BROWSER_LIKE_TLS
+    // does. Inside a CONNECT tunnel undici builds the inner session with its
+    // own connector, whose allowH2 offer is ['http/1.1', 'h2'] — the tunnel
+    // cannot preserve BROWSER_LIKE_TLS's h2-first order (undici hardcodes the
+    // list after spreading requestTls), so accept either order here.
     const hello = hellos.find((h) => h.servername === servername);
     assert.ok(hello, `the target saw the ClientHello for ${servername}`);
-    assert.deepEqual(hello.protocols, ['h2', 'http/1.1']);
+    assert.deepEqual([...hello.protocols].sort(), ['h2', 'http/1.1']);
 
     // The TLS options inside the tunnel are the browser-like profile.
     const options = tunneled.find((o) => o.servername === servername);

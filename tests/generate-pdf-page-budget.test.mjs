@@ -1,5 +1,6 @@
 import { spawnSync } from 'child_process';
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -88,14 +89,18 @@ copyFileSync(join(ROOT, 'lib', 'local-today.mjs'), join(sandbox, 'lib', 'local-t
 // and every spawned generate-pdf dies before parsing argv (#3165). Link the
 // package in beside the playwright stub so the sandbox stands on its own.
 linkRepoPackage(sandbox, 'js-yaml');
-mkdirSync(playwrightStub, { recursive: true });
-writeFileSync(join(playwrightStub, 'package.json'), JSON.stringify({
-  name: 'playwright',
-  type: 'module',
-  exports: './index.js',
-}), 'utf-8');
-writeFileSync(join(playwrightStub, 'index.js'), `
-import { readFile, writeFile } from 'fs/promises';
+const chromeUseStub = join(sandbox, 'chrome-use-stub.mjs');
+writeFileSync(chromeUseStub, `#!/usr/bin/env node
+import { readFileSync, writeFileSync, existsSync } from 'fs';
+import { join } from 'path';
+
+const args = process.argv.slice(2);
+const sandbox = ${JSON.stringify(sandbox)};
+const stateFile = join(sandbox, '.stub-state.json');
+const cmds = ['open', 'eval', 'pdf', 'close', 'set'];
+const idx = args.findIndex(a => cmds.includes(a));
+const cmd = idx >= 0 ? args[idx] : '';
+const arg1 = idx >= 0 ? args[idx + 1] : '';
 
 const twoPagePdf = Buffer.from(\`%PDF-1.7
 1 0 obj
@@ -136,29 +141,22 @@ endobj
 endobj
 %%EOF\`, 'latin1');
 
-export const chromium = {
-  async launch() {
-    let renderedPdf = twoPagePdf;
-    return {
-      async newPage() {
-        return {
-          async goto(url) {
-            const html = await readFile(new URL(url), 'utf-8');
-            // Keep the document that actually reached the renderer, after every
-            // transform generate-pdf.mjs applies to it. Written to the sandbox
-            // (the spawned script's cwd) so a case can assert on it.
-            await writeFile('.rendered.html', html, 'utf-8');
-            renderedPdf = html.includes('THREE_PAGE_FIXTURE') ? threePagePdf : twoPagePdf;
-          },
-          async evaluate() {},
-          async pdf() { return renderedPdf; },
-        };
-      },
-      async close() {},
-    };
-  },
-};
+if (cmd === 'open') {
+  const html = readFileSync(new URL(arg1), 'utf-8');
+  writeFileSync(join(sandbox, '.rendered.html'), html, 'utf-8');
+  writeFileSync(stateFile, JSON.stringify({ three: html.includes('THREE_PAGE_FIXTURE') }));
+  process.stdout.write(JSON.stringify({ success: true, data: { url: arg1 }, error: null }) + '\\n');
+} else if (cmd === 'eval' || cmd === 'set') {
+  process.stdout.write(JSON.stringify({ success: true, data: { result: null }, error: null }) + '\\n');
+} else if (cmd === 'pdf') {
+  const { three = false } = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {};
+  writeFileSync(arg1, three ? threePagePdf : twoPagePdf);
+  process.stdout.write(JSON.stringify({ success: true, data: {}, error: null }) + '\\n');
+} else if (cmd === 'close') {
+  process.stdout.write(JSON.stringify({ success: true, data: {}, error: null }) + '\\n');
+}
 `, 'utf-8');
+chmodSync(chromeUseStub, 0o755);
 writeFileSync(input, `<!doctype html>
 <html>
   <body>
@@ -182,7 +180,7 @@ copyFileSync(input, externalInput);
 function runPdf(args, env = {}) {
   const result = spawnSync(NODE, [script, ...args], {
     cwd: sandbox,
-    env: ownRootEnv(env),
+    env: ownRootEnv({ CHROME_USE_BIN: chromeUseStub, ...env }),
     encoding: 'utf-8',
     timeout: 30_000,
   });
@@ -684,36 +682,22 @@ try {
     fail(`renderHtmlToPdf sent maxPages NaN to the shared painter: ${sharedRejection?.message ?? 'no error'}; painted=${painted}`);
   }
 
-  // #6377: the painter's own console output goes nowhere, so a warn-only
-  // overflow it kept as a draft must come back through the socket as
-  // draftPath, and the client must repeat the warning and the draft line
-  // instead of logging a PDF generated at the output path.
-  const draftSocketDir = mkdtempSync(join(tmpdir(), 'co-pb-draft-'));
-  const draftSocketPath = process.platform === 'win32'
-    ? `\\\\.\\pipe\\career-ops-page-budget-draft-${process.pid}`
-    : join(draftSocketDir, 'pdf.sock');
+  // #6377: on the unified chrome-use path, a warn-only overflow kept as a
+  // sibling draft must return draftPath, print the warning + draft line, and
+  // never write or index the output path.
   const sharedDraftPdf = join(sandbox, 'shared-overflow.pdf');
   const sharedDraft = join(sandbox, 'shared-overflow.overflow.pdf');
-  const draftServer = await startPdfServer({
-    socketPath: draftSocketPath,
-    launchBrowser: async () => ({ async close() {} }),
-    render: async (_browser, _html, outputPath) => {
-      const draftPath = outputPath.replace(/\.pdf$/, '.overflow.pdf');
-      writeFileSync(draftPath, 'OVERFLOW DRAFT', 'latin1');
-      return { outputPath, draftPath, pageCount: 2, size: 14 };
-    },
-  });
-  const clientLines = [];
   const savedLog = console.log;
   const savedWarn = console.warn;
+  const clientLines = [];
   let sharedDraftResult = null;
   let sharedDraftError = null;
+  const prevBin = process.env.CHROME_USE_BIN;
   try {
-    process.env.CAREER_OPS_PDF_SHARED = '1';
-    process.env.CAREER_OPS_PDF_SOCKET = draftSocketPath;
+    process.env.CHROME_USE_BIN = chromeUseStub;
     console.log = (...args) => clientLines.push(args.join(' '));
     console.warn = (...args) => clientLines.push(args.join(' '));
-    sharedDraftResult = await renderHtmlToPdf('<!doctype html><html><body>shared</body></html>', sharedDraftPdf, {
+    sharedDraftResult = await renderHtmlToPdf('<!doctype html><html><body>shared THREE_PAGE_FIXTURE</body></html>', sharedDraftPdf, {
       workspaceRoot: sandbox,
       maxPages: 1,
     });
@@ -722,26 +706,23 @@ try {
   } finally {
     console.log = savedLog;
     console.warn = savedWarn;
-    if (savedShared === undefined) delete process.env.CAREER_OPS_PDF_SHARED;
-    else process.env.CAREER_OPS_PDF_SHARED = savedShared;
-    if (savedSocket === undefined) delete process.env.CAREER_OPS_PDF_SOCKET;
-    else process.env.CAREER_OPS_PDF_SOCKET = savedSocket;
-    await draftServer.close();
-    rmSync(draftSocketDir, { recursive: true, force: true });
+    if (prevBin === undefined) delete process.env.CHROME_USE_BIN;
+    else process.env.CHROME_USE_BIN = prevBin;
   }
   const clientOutput = clientLines.join('\n');
   if (
     !sharedDraftError &&
     sharedDraftResult?.draftPath === sharedDraft &&
-    sharedDraftResult?.pageCount === 2 &&
+    sharedDraftResult?.pageCount === 3 &&
     !existsSync(sharedDraftPdf) &&
-    clientOutput.includes('CV is 2 pages') &&
+    existsSync(sharedDraft) &&
+    clientOutput.includes('CV is 3 pages') &&
     clientOutput.includes(`⚠️  Overflow draft: ${sharedDraft}`) &&
     !clientOutput.includes('✅ PDF generated')
   ) {
-    pass('a warn-only overflow kept as a draft by the shared painter comes back as draftPath and is not logged as generated');
+    pass('a warn-only overflow kept as a draft on the chrome-use path comes back as draftPath and is not logged as generated');
   } else {
-    fail(`the shared painter's overflow draft was lost on the way back: ${sharedDraftError?.message ?? JSON.stringify(sharedDraftResult)}\n${clientOutput}`);
+    fail(`the chrome-use overflow draft was lost on the way back: ${sharedDraftError?.message ?? JSON.stringify(sharedDraftResult)}\n${clientOutput}`);
   }
   // --- Optional sections that arrived as a bare header (#3986) -------------
   // The builders strip these from the payload before filling a template, but

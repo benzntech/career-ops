@@ -11,8 +11,57 @@ import { pass, fail, linkRepoPackage, ownRootEnv, ROOT, NODE, SANDBOX_DATA_ROOT 
 import { spawnSync } from 'child_process';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, mkdtempSync, rmSync } from 'fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
+
+function makeChromeUseStub(sandbox) {
+  const stubPath = join(sandbox, 'chrome-use-stub.mjs');
+  writeFileSync(stubPath, `#!/usr/bin/env node
+import { readFileSync, writeFileSync, existsSync } from 'fs';
+import { join } from 'path';
+
+const args = process.argv.slice(2);
+const stateFile = join(${JSON.stringify(sandbox)}, '.stub-state.json');
+const cmds = ['open', 'eval', 'pdf', 'close', 'set'];
+const idx = args.findIndex(a => cmds.includes(a));
+const cmd = idx >= 0 ? args[idx] : '';
+const arg1 = idx >= 0 ? args[idx + 1] : '';
+
+function twoPagePdf(markerText) {
+  const marker = Buffer.from(markerText, 'utf-8').toString('base64');
+  return Buffer.from(\`%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Marker (\${marker}) >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R >>
+endobj
+%%EOF\`, 'latin1');
+}
+
+if (cmd === 'open') {
+  const html = readFileSync(new URL(arg1), 'utf-8');
+  writeFileSync(stateFile, JSON.stringify({ html }));
+  process.stdout.write(JSON.stringify({ success: true, data: { url: arg1 }, error: null }) + '\\n');
+} else if (cmd === 'eval' || cmd === 'set') {
+  process.stdout.write(JSON.stringify({ success: true, data: { result: null }, error: null }) + '\\n');
+} else if (cmd === 'pdf') {
+  const { html = '' } = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf-8')) : {};
+  writeFileSync(arg1, twoPagePdf(html));
+  process.stdout.write(JSON.stringify({ success: true, data: {}, error: null }) + '\\n');
+} else if (cmd === 'close') {
+  process.stdout.write(JSON.stringify({ success: true, data: {}, error: null }) + '\\n');
+}
+`, 'utf-8');
+  chmodSync(stubPath, 0o755);
+  return stubPath;
+}
 
 console.log('\nCV section order from config/profile.yml (#2533)');
 
@@ -1052,58 +1101,14 @@ ${sections.join('\n')}</div>
       'utf-8',
     );
 
-    const playwrightStub = join(sandbox, 'node_modules', 'playwright');
-    mkdirSync(playwrightStub, { recursive: true });
-    writeFileSync(join(playwrightStub, 'package.json'), JSON.stringify({
-      name: 'playwright', type: 'module', exports: './index.js',
-    }), 'utf-8');
-    writeFileSync(join(playwrightStub, 'index.js'), `
-import { readFile } from 'fs/promises';
-function twoPagePdf(markerText) {
-  const marker = Buffer.from(markerText, 'utf-8').toString('base64');
-  return Buffer.from(\`%PDF-1.7
-1 0 obj
-<< /Type /Catalog /Pages 2 0 R >>
-endobj
-2 0 obj
-<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>
-endobj
-3 0 obj
-<< /Type /Page /Parent 2 0 R /Marker (\${marker}) >>
-endobj
-4 0 obj
-<< /Type /Page /Parent 2 0 R >>
-endobj
-%%EOF\`, 'latin1');
-}
-function makePage() {
-  let rendered = '';
-  return {
-    async goto(url) { rendered = await readFile(new URL(url), 'utf-8'); },
-    async evaluate() {},
-    async pdf() { return twoPagePdf(rendered); },
-    async close() {},
-  };
-}
-export const chromium = {
-  async launch() {
-    return {
-      async newContext() {
-        return { async newPage() { return makePage(); }, async close() {} };
-      },
-      async newPage() { return makePage(); },
-      async close() {},
-    };
-  },
-};
-`, 'utf-8');
-
+    const chromeUseStub = makeChromeUseStub(sandbox);
     writeFileSync(join(sandbox, 'in.html'), FIXTURE, 'utf-8');
     const manifest = join(sandbox, 'batch.json');
     writeFileSync(manifest, JSON.stringify([{ input: 'in.html', output: 'out/in.pdf' }]), 'utf-8');
 
     const run = spawnSync(NODE, [script, `--batch=${manifest}`], {
-      cwd: sandbox, encoding: 'utf-8', timeout: 60_000, env: ownRootEnv(),
+      cwd: sandbox, encoding: 'utf-8', timeout: 60_000,
+      env: ownRootEnv({ CHROME_USE_BIN: chromeUseStub }),
     });
     const outPdf = join(sandbox, 'out', 'in.pdf');
 
@@ -1214,51 +1219,7 @@ export const chromium = {
     );
     writeFileSync(join(ws, 'in.html'), FIXTURE, 'utf-8');
 
-    const playwrightStub = join(sandbox, 'node_modules', 'playwright');
-    mkdirSync(playwrightStub, { recursive: true });
-    writeFileSync(join(playwrightStub, 'package.json'), JSON.stringify({
-      name: 'playwright', type: 'module', exports: './index.js',
-    }), 'utf-8');
-    writeFileSync(join(playwrightStub, 'index.js'), `
-import { readFile } from 'fs/promises';
-function twoPagePdf(markerText) {
-  const marker = Buffer.from(markerText, 'utf-8').toString('base64');
-  return Buffer.from(\`%PDF-1.7
-1 0 obj
-<< /Type /Catalog /Pages 2 0 R >>
-endobj
-2 0 obj
-<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>
-endobj
-3 0 obj
-<< /Type /Page /Parent 2 0 R /Marker (\${marker}) >>
-endobj
-4 0 obj
-<< /Type /Page /Parent 2 0 R >>
-endobj
-%%EOF\`, 'latin1');
-}
-function makePage() {
-  let rendered = '';
-  return {
-    async goto(url) { rendered = await readFile(new URL(url), 'utf-8'); },
-    async evaluate() {},
-    async pdf() { return twoPagePdf(rendered); },
-    async close() {},
-  };
-}
-export const chromium = {
-  async launch() {
-    return {
-      async newContext() {
-        return { async newPage() { return makePage(); }, async close() {} };
-      },
-      async newPage() { return makePage(); },
-      async close() {},
-    };
-  },
-};
-`, 'utf-8');
+    const chromeUseStub = makeChromeUseStub(sandbox);
 
     const manifest = join(ws, 'batch.json');
     writeFileSync(manifest, JSON.stringify([{ input: 'in.html', output: 'out/in.pdf' }]), 'utf-8');
@@ -1267,7 +1228,7 @@ export const chromium = {
       cwd: sandbox,
       encoding: 'utf-8',
       timeout: 60_000,
-      env: ownRootEnv({ CAREER_OPS_TRACKER: join(ws, 'data', 'applications.md') }),
+      env: ownRootEnv({ CAREER_OPS_TRACKER: join(ws, 'data', 'applications.md'), CHROME_USE_BIN: chromeUseStub }),
     });
     const outPdf = join(ws, 'out', 'in.pdf');
 

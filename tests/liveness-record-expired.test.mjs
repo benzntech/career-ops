@@ -113,7 +113,7 @@ test('main() hands the verdict code to the recorder, from both rungs', () => {
   const body = src.slice(src.indexOf('async function main('));
   assert.match(body, /verdicts\.push\(\{[^}]*\bcode\b[^}]*\}\)/, 'the pushed verdict drops its code');
   assert.match(body, /\(\{ result, reason, code \} = api\)/, 'the API rung drops the verdict code');
-  assert.match(body, /\(\{ result, reason, code \} = await checkUrlLivenessWithFallback/, 'the browser rung drops the verdict code');
+  assert.match(body, /\(\{ result, reason, code \} = await checkUrlLivenessWith(?:ChromeUse)?Fallback/, 'the browser rung drops the verdict code');
 });
 
 test('--help documents the opt-out', () => {

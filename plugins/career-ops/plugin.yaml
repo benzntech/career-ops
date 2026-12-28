@@ -1,0 +1,29 @@
+name: career-ops
+version: 1.0.0
+description: "Multi-person career operations automation for Hermes Agent — 7-block job evaluation, ATS CV generation, job scanning, application tracking, interview prep, and recruiter outreach."
+author: "Career-Ops"
+kind: standalone
+entry_point: "career_ops:register"
+hooks:
+  - pre_llm_call
+config_schema:
+  workspace_root:
+    type: string
+    description: "Root directory of the career-ops workspace"
+    default: ""
+  default_profile:
+    type: string
+    description: "Default candidate profile ID"
+    default: ""
+  job_scan_sites:
+    type: string
+    description: "Comma-separated list of job portal sites (linkedin,indeed,glassdoor,zip_recruiter,google)"
+    default: "linkedin,indeed,glassdoor"
+  results_per_scan:
+    type: integer
+    description: "Maximum results per scan portal"
+    default: 10
+  follow_up_days:
+    type: integer
+    description: "Days before a follow-up reminder is triggered"
+    default: 5
